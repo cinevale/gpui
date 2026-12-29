@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, CpuPlanes, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, VideoImage, get_gamma_correction_ratios, quad_depth,
+    AtlasTextureId, Bounds, CpuFormat, CpuPlanes, DevicePixels, GpuSpecs, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, VideoImage, get_gamma_correction_ratios, quad_depth,
     quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
@@ -99,7 +99,12 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+    // The fields of `gpui::SurfaceShaderColor`, which can't implement `Pod` here.
     ycbcr_to_rgb: [[f32; 4]; 4],
+    transfer: u32,
+    bt2020_primaries: u32,
+    packed_16_bit: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -211,6 +216,7 @@ struct WgpuResources {
 
 /// Textures and uniforms for one CPU video frame, rewritten only when a new frame arrives.
 struct SurfaceTarget {
+    format: CpuFormat,
     size: Size<DevicePixels>,
     y: wgpu::Texture,
     cb_cr: wgpu::Texture,
@@ -1851,10 +1857,9 @@ impl WgpuRendererCore {
                     continue;
                 }
             };
-            if slot
-                .as_ref()
-                .is_none_or(|target| target.size != planes.size())
-            {
+            if slot.as_ref().is_none_or(|target| {
+                target.size != planes.size() || target.format != planes.format()
+            }) {
                 *slot = Some(Self::create_surface_target(
                     &resources.device,
                     &resources.bind_group_layouts.surfaces,
@@ -1865,9 +1870,10 @@ impl WgpuRendererCore {
             let Some(target) = slot else { continue };
             if target.uploaded.as_ref() != Some(planes) {
                 let chroma = planes.chroma_size();
+                let sample = planes.format().bytes_per_sample() as u32;
                 for (texture, data, bytes_per_pixel, size) in [
-                    (&target.y, planes.y(), 1, planes.size()),
-                    (&target.cb_cr, planes.cb_cr(), 2, chroma),
+                    (&target.y, planes.y(), sample, planes.size()),
+                    (&target.cb_cr, planes.cb_cr(), 2 * sample, chroma),
                 ] {
                     resources.queue.write_texture(
                         texture.as_image_copy(),
@@ -1886,10 +1892,23 @@ impl WgpuRendererCore {
                 }
                 target.uploaded = Some(planes.clone());
             }
+            let gpui::SurfaceShaderColor {
+                ycbcr_to_rgb,
+                transfer,
+                bt2020_primaries,
+                packed_16_bit: _,
+                _pad,
+            } = surface.surface.shader_color();
             let params = SurfaceParams {
                 bounds: surface.bounds.into(),
                 content_mask: surface.content_mask.bounds.into(),
-                ycbcr_to_rgb: surface.surface.color.ycbcr_to_rgb(),
+                ycbcr_to_rgb,
+                transfer,
+                bt2020_primaries,
+                // 16-bit normalized textures aren't available everywhere (WebGPU), so P010 is
+                // uploaded as 8-bit (low, high) pairs that the shader recombines.
+                packed_16_bit: (planes.format() == CpuFormat::P010) as u32,
+                _pad: 0,
             };
             resources
                 .queue
@@ -1920,12 +1939,15 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             })
         };
-        let y = texture("surface_y", planes.size(), wgpu::TextureFormat::R8Unorm);
-        let cb_cr = texture(
-            "surface_cb_cr",
-            planes.chroma_size(),
-            wgpu::TextureFormat::Rg8Unorm,
-        );
+        let (y_format, cb_cr_format) = match planes.format() {
+            CpuFormat::Nv12 => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
+            CpuFormat::P010 => (
+                wgpu::TextureFormat::Rg8Unorm,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+        };
+        let y = texture("surface_y", planes.size(), y_format);
+        let cb_cr = texture("surface_cb_cr", planes.chroma_size(), cb_cr_format);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("surface_params"),
             size: std::mem::size_of::<SurfaceParams>() as u64,
@@ -1957,6 +1979,7 @@ impl WgpuRendererCore {
             ],
         });
         SurfaceTarget {
+            format: planes.format(),
             size: planes.size(),
             y,
             cb_cr,
@@ -3249,8 +3272,9 @@ mod tests {
     #[test]
     fn headless_renderer_draws_cpu_video_frames() -> anyhow::Result<()> {
         use gpui::{
-            CpuPlanes, DevicePixels, PaintSurface, PlatformHeadlessRenderer, Scene, VideoColor,
-            VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
+            ColorPrimaries, CpuFormat, CpuPlanes, DevicePixels, PaintSurface,
+            PlatformHeadlessRenderer, Scene, TransferFunction, VideoColor, VideoImage,
+            VideoSurface, YCbCrMatrix, YCbCrRange,
         };
 
         // Encoded with the forward equations, independently of `VideoColor::ycbcr_to_rgb`.
@@ -3270,6 +3294,7 @@ mod tests {
             .map(|value| value.round().clamp(0.0, 255.0) as u8);
             // An odd size, so the chroma plane rounds up.
             let planes = CpuPlanes::new(
+                CpuFormat::Nv12,
                 Size {
                     width: DevicePixels(15),
                     height: DevicePixels(15),
@@ -3279,7 +3304,11 @@ mod tests {
             )?;
             anyhow::Ok(VideoSurface {
                 image: VideoImage::Cpu(planes),
-                color: VideoColor { matrix, range },
+                color: VideoColor {
+                    matrix,
+                    range,
+                    ..VideoColor::BT709
+                },
             })
         };
         let scene_of = |surface: VideoSurface| {
@@ -3355,12 +3384,70 @@ mod tests {
         renderer.render_scene(&scene, target)?;
         let second = textures(&renderer);
         assert_eq!(second.0, first.0);
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "`VideoImage` has only the `Cpu` variant off Apple platforms"
+        )]
         let VideoImage::Cpu(next_planes) = &next.image else {
             unreachable!()
         };
         assert_eq!(second.1.as_ref(), Some(next_planes));
         renderer.render_scene(&scene, target)?;
         assert_eq!(textures(&renderer), second);
+
+        // HDR10: P010, BT.2020, PQ, tone mapped for an SDR target. 20 nits is below the knee, so it
+        // shows as (20 / 203) ^ (1 / 2.4); BT.709 red given as BT.2020 light comes back pure.
+        let nits_to_pq = |nits: f64| {
+            let (m1, m2, c1, c2, c3) = (0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875);
+            let y = (nits / 10000.0).powf(m1);
+            ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+        };
+        let grey = ((20.0f64 / 203.0).powf(1.0 / 2.4) * 255.0).round() as u8;
+        for (rgb, expected) in [
+            ([nits_to_pq(20.0); 3], [grey; 3]),
+            (
+                [0.6274, 0.0691, 0.0164].map(|share| nits_to_pq(20.0 * share)),
+                [grey, 0, 0],
+            ),
+            ([1.0; 3], [255; 3]),
+        ] {
+            let (kr, kb) = (0.2627, 0.0593);
+            let [r, g, b] = rgb;
+            let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+            let codes = [
+                64.0 + 876.0 * y,
+                512.0 + 896.0 * (b - y) / (2.0 * (1.0 - kb)),
+                512.0 + 896.0 * (r - y) / (2.0 * (1.0 - kr)),
+            ]
+            .map(|code: f64| ((code.round() as u16) << 6).to_le_bytes());
+            let planes = CpuPlanes::new(
+                CpuFormat::P010,
+                Size {
+                    width: DevicePixels(15),
+                    height: DevicePixels(15),
+                },
+                codes[0].repeat(15 * 15).into(),
+                [codes[1], codes[2]].concat().repeat(8 * 8).into(),
+            )?;
+            let surface = VideoSurface {
+                image: VideoImage::Cpu(planes),
+                color: VideoColor {
+                    matrix: YCbCrMatrix::Bt2020Ncl,
+                    range: YCbCrRange::Limited,
+                    primaries: ColorPrimaries::Bt2020,
+                    transfer: TransferFunction::Pq,
+                },
+            };
+            let image = renderer.render_scene_to_image(&scene_of(surface), target)?;
+            let [blue, green, red, _] = image.pixels()[0];
+            for (actual, expected) in [red, green, blue].into_iter().zip(expected) {
+                assert!(
+                    actual.abs_diff(expected) <= 3,
+                    "PQ {rgb:?}: got {:?}, expected {expected:?}",
+                    [red, green, blue]
+                );
+            }
+        }
         Ok(())
     }
 

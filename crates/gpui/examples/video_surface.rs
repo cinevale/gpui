@@ -4,9 +4,9 @@
 //! the same colours drawn as ordinary quads. The two rows should match.
 
 use gpui::{
-    App, Bounds, Context, CpuPlanes, DevicePixels, ObjectFit, Rgba, VideoColor, VideoImage,
-    VideoSurface, Window, WindowBounds, WindowOptions, YCbCrMatrix, YCbCrRange, div, prelude::*,
-    px, rgb, size, surface,
+    App, Bounds, Context, CpuFormat, CpuPlanes, DevicePixels, ObjectFit, Rgba, VideoColor,
+    VideoImage, VideoSurface, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    surface,
 };
 use gpui_platform::application;
 
@@ -41,6 +41,7 @@ fn color_bars() -> VideoSurface {
         }
     }
     let planes = CpuPlanes::new(
+        CpuFormat::Nv12,
         size(DevicePixels(WIDTH), DevicePixels(HEIGHT)),
         y_plane.into(),
         cb_cr_plane.into(),
@@ -48,10 +49,7 @@ fn color_bars() -> VideoSurface {
     .expect("the planes match the frame size");
     VideoSurface {
         image: VideoImage::Cpu(planes),
-        color: VideoColor {
-            matrix: YCbCrMatrix::Bt709,
-            range: YCbCrRange::Limited,
-        },
+        color: VideoColor::BT709,
     }
 }
 

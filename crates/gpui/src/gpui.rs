@@ -176,7 +176,6 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
@@ -342,7 +341,10 @@ pub use text_system::{
 };
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
-pub use video::{CpuPlanes, VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange};
+pub use video::{
+    BitDepth, ColorPrimaries, CpuFormat, CpuPlanes, SurfaceShaderColor, TransferFunction,
+    VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
+};
 #[doc(hidden)]
 pub use view::ViewElement;
 pub use view::{AnyView, AnyWeakView, EmptyView, View};
