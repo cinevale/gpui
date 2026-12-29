@@ -3384,6 +3384,10 @@ mod tests {
         renderer.render_scene(&scene, target)?;
         let second = textures(&renderer);
         assert_eq!(second.0, first.0);
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "`VideoImage` has only the `Cpu` variant off Apple platforms"
+        )]
         let VideoImage::Cpu(next_planes) = &next.image else {
             unreachable!()
         };
