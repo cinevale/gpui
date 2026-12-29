@@ -1,4 +1,6 @@
 use crate::{DevicePixels, Size, size};
+#[cfg(target_os = "linux")]
+use anyhow::Context as _;
 use anyhow::{Result, ensure};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::{CFRetained, CFString};
@@ -14,6 +16,11 @@ use objc2_core_video::{
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::{
+    io::{Seek as _, SeekFrom},
+    os::fd::{BorrowedFd, RawFd},
+};
 
 /// A decoded video frame for [`crate::Window::paint_surface`].
 ///
@@ -36,6 +43,8 @@ impl VideoSurface {
                 DevicePixels(CVPixelBufferGetWidth(buffer) as i32),
                 DevicePixels(CVPixelBufferGetHeight(buffer) as i32),
             ),
+            #[cfg(target_os = "linux")]
+            VideoImage::DmaBuf(image) => image.size(),
             VideoImage::Cpu(planes) => planes.size,
         }
     }
@@ -54,10 +63,9 @@ impl VideoSurface {
                     BitDepth::Eight
                 }
             }
-            VideoImage::Cpu(planes) => match planes.format {
-                CpuFormat::Nv12 => BitDepth::Eight,
-                CpuFormat::P010 => BitDepth::Ten,
-            },
+            #[cfg(target_os = "linux")]
+            VideoImage::DmaBuf(image) => image.format().bit_depth(),
+            VideoImage::Cpu(planes) => planes.format.bit_depth(),
         }
     }
 
@@ -174,6 +182,10 @@ pub enum VideoImage {
     /// drawn without a copy.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     PixelBuffer(CFRetained<CVPixelBuffer>),
+    /// A frame in dmabufs from a hardware decoder, imported without a copy where the renderer
+    /// can (see [`crate::GpuSpecs::supports_dmabuf_video`]), or else drawn from its fallback.
+    #[cfg(target_os = "linux")]
+    DmaBuf(DmaBufImage),
     /// Planes in CPU memory, copied to the GPU by the renderer.
     Cpu(CpuPlanes),
 }
@@ -203,6 +215,13 @@ impl CpuFormat {
         match self {
             CpuFormat::Nv12 => 1,
             CpuFormat::P010 => 2,
+        }
+    }
+
+    fn bit_depth(self) -> BitDepth {
+        match self {
+            CpuFormat::Nv12 => BitDepth::Eight,
+            CpuFormat::P010 => BitDepth::Ten,
         }
     }
 }
@@ -297,6 +316,167 @@ impl PartialEq for CpuPlanes {
 }
 
 impl Eq for CpuPlanes {}
+
+/// One plane of a [`DmaBufImage`].
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    /// The dmabuf holding the plane. Planes may share one.
+    pub fd: RawFd,
+    /// Where the plane starts in the dmabuf, in bytes.
+    pub offset: u32,
+    /// The distance between rows, in bytes.
+    pub stride: u32,
+}
+
+/// A two-plane 4:2:0 frame in dmabufs, laid out like [`CpuPlanes`] of the same [`CpuFormat`]
+/// (`DRM_FORMAT_NV12` or `DRM_FORMAT_P010`) but with strides and a DRM format modifier.
+///
+/// Cheap to clone. Frames are compared by identity: a new frame is a new `DmaBufImage`.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct DmaBufImage(Arc<DmaBufInner>);
+
+#[cfg(target_os = "linux")]
+struct DmaBufInner {
+    format: CpuFormat,
+    size: Size<DevicePixels>,
+    modifier: u64,
+    planes: [DmaBufPlane; 2],
+    fallback: Option<CpuPlanes>,
+    // Dropped last, with the image: it keeps the fds and the decoder's surface alive.
+    _owner: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufImage {
+    /// Checks the layout against the frame size and the dmabufs' sizes: `[Y, CbCr]` planes,
+    /// each row at least `width` samples (CbCr: `ceil(width / 2)` pairs), all rows inside the
+    /// dmabuf. `fallback`, drawn when a renderer can't import the frame, must have the same
+    /// format and size.
+    ///
+    /// # Safety
+    ///
+    /// Each plane's `fd` must be a dmabuf that stays open for as long as `owner` lives, holding
+    /// the plane at `offset` with rows `stride` bytes apart in the layout `modifier` describes,
+    /// and the producer must have finished writing it.
+    pub unsafe fn new(
+        format: CpuFormat,
+        size: Size<DevicePixels>,
+        modifier: u64,
+        planes: [DmaBufPlane; 2],
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+        fallback: Option<CpuPlanes>,
+    ) -> Result<Self> {
+        ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "video frame size {size:?} is empty"
+        );
+        let sample = format.bytes_per_sample() as u64;
+        let chroma = CpuPlanes::chroma_size_of(size);
+        for (name, plane, plane_size, bytes_per_pixel) in [
+            ("Y", planes[0], size, sample),
+            ("CbCr", planes[1], chroma, 2 * sample),
+        ] {
+            let DmaBufPlane { fd, offset, stride } = plane;
+            ensure!(fd >= 0, "dmabuf {name} plane has invalid fd {fd}");
+            let row = plane_size.width.0 as u64 * bytes_per_pixel;
+            ensure!(
+                u64::from(stride) >= row,
+                "dmabuf {name} plane stride {stride} is shorter than a row of {row} bytes"
+            );
+            // SAFETY: The caller guarantees `fd` is open; it's only borrowed for this call.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            let dmabuf_len = std::fs::File::from(fd.try_clone_to_owned()?)
+                .seek(SeekFrom::End(0))
+                .with_context(|| format!("reading the size of the dmabuf {name} plane"))?;
+            let end =
+                u64::from(offset) + u64::from(stride) * (plane_size.height.0 as u64 - 1) + row;
+            ensure!(
+                end <= dmabuf_len,
+                "dmabuf {name} plane ends at byte {end}, past the dmabuf's {dmabuf_len} bytes"
+            );
+        }
+        if let Some(fallback) = &fallback {
+            ensure!(
+                fallback.format == format && fallback.size == size,
+                "fallback frame is {:?} {:?}, expected {format:?} {size:?}",
+                fallback.format,
+                fallback.size,
+            );
+        }
+        Ok(Self(Arc::new(DmaBufInner {
+            format,
+            size,
+            modifier,
+            planes,
+            fallback,
+            _owner: owner,
+        })))
+    }
+
+    /// The sample layout.
+    pub fn format(&self) -> CpuFormat {
+        self.0.format
+    }
+
+    /// The size of the Y plane.
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.0.size
+    }
+
+    /// The size of the CbCr plane, in Cb, Cr pairs.
+    pub fn chroma_size(&self) -> Size<DevicePixels> {
+        CpuPlanes::chroma_size_of(self.0.size)
+    }
+
+    /// The DRM format modifier both planes are laid out with.
+    pub fn modifier(&self) -> u64 {
+        self.0.modifier
+    }
+
+    /// The `[Y, CbCr]` planes.
+    pub fn planes(&self) -> &[DmaBufPlane; 2] {
+        &self.0.planes
+    }
+
+    /// The frame drawn when a renderer can't import the dmabufs.
+    pub fn fallback(&self) -> Option<&CpuPlanes> {
+        self.0.fallback.as_ref()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DmaBufImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let DmaBufInner {
+            format,
+            size,
+            modifier,
+            planes,
+            fallback,
+            _owner: _,
+        } = &*self.0;
+        f.debug_struct("DmaBufImage")
+            .field("format", format)
+            .field("size", size)
+            .field("modifier", &format_args!("{modifier:#018x}"))
+            .field("planes", planes)
+            .field("fallback", &fallback.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PartialEq for DmaBufImage {
+    fn eq(&self, other: &Self) -> bool {
+        let Self(inner) = self;
+        Arc::ptr_eq(inner, &other.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Eq for DmaBufImage {}
 
 /// How a [`VideoSurface`]'s Y'CbCr values map to RGB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,5 +700,150 @@ mod tests {
         // P010 holds two bytes per sample.
         assert!(frame(CpuFormat::P010, 4, 2, 16, 8).is_ok());
         assert!(frame(CpuFormat::P010, 4, 2, 8, 4).is_err());
+    }
+
+    /// A file of `len` bytes, standing in for a dmabuf: `DmaBufImage::new` only reads its size.
+    #[cfg(target_os = "linux")]
+    fn buffer(len: u64) -> std::os::fd::OwnedFd {
+        use std::os::fd::FromRawFd as _;
+        // SAFETY: The name is a valid C string, and a returned fd is owned by nothing else.
+        let fd = unsafe { libc::memfd_create(c"gpui-video-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        // SAFETY: `fd` was just created and is owned here.
+        let file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        file.set_len(len).expect("sizing the memfd");
+        file.into()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dmabuf_image(
+        format: CpuFormat,
+        (width, height): (i32, i32),
+        planes: [(std::os::fd::RawFd, u32, u32); 2],
+        fallback: Option<CpuPlanes>,
+    ) -> Result<DmaBufImage> {
+        // SAFETY: The fds are memfds that outlive the image; the tests only check validation.
+        unsafe {
+            DmaBufImage::new(
+                format,
+                size(DevicePixels(width), DevicePixels(height)),
+                0,
+                planes.map(|(fd, offset, stride)| DmaBufPlane { fd, offset, stride }),
+                Arc::new(()),
+                fallback,
+            )
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_image_rejects_bad_layouts() {
+        use std::os::fd::AsRawFd as _;
+        let file = buffer(4096);
+        let fd = file.as_raw_fd();
+        let nv12 = |size, planes| dmabuf_image(CpuFormat::Nv12, size, planes, None);
+        // 4x2 NV12 at a 64-byte stride: Y rows at 0 and 64, CbCr row at 128.
+        assert!(nv12((4, 2), [(fd, 0, 64), (fd, 128, 64)]).is_ok());
+        // Odd widths round the CbCr row up to whole pairs.
+        assert!(nv12((3, 1), [(fd, 0, 3), (fd, 3, 4)]).is_ok());
+        assert!(nv12((3, 1), [(fd, 0, 3), (fd, 3, 3)]).is_err());
+        assert!(nv12((0, 2), [(fd, 0, 64), (fd, 128, 64)]).is_err());
+        assert!(nv12((4, -2), [(fd, 0, 64), (fd, 128, 64)]).is_err());
+        assert!(nv12((4, 2), [(-1, 0, 64), (fd, 128, 64)]).is_err());
+        assert!(nv12((4, 2), [(fd, 0, 64), (-1, 128, 64)]).is_err());
+        assert!(nv12((4, 2), [(fd, 0, 3), (fd, 128, 64)]).is_err());
+        // P010 rows hold two bytes per sample.
+        assert!(dmabuf_image(CpuFormat::P010, (4, 2), [(fd, 0, 8), (fd, 64, 8)], None).is_ok());
+        assert!(dmabuf_image(CpuFormat::P010, (4, 2), [(fd, 0, 4), (fd, 64, 8)], None).is_err());
+        // Planes must end inside the buffer: the last CbCr byte here is byte 4096.
+        assert!(nv12((4, 2), [(fd, 0, 64), (fd, 4093, 64)]).is_err());
+        assert!(nv12((4, 2), [(fd, 0, 64), (fd, 4092, 64)]).is_ok());
+        assert!(nv12((4, 64), [(fd, 0, 64), (fd, 0, 64)]).is_ok());
+        assert!(nv12((4, 65), [(fd, 0, 64), (fd, 0, 64)]).is_err());
+        // A closed fd can't be measured.
+        let closed = buffer(4096);
+        let closed_fd = closed.as_raw_fd();
+        drop(closed);
+        assert!(nv12((4, 2), [(closed_fd, 0, 64), (fd, 128, 64)]).is_err());
+
+        let cpu = |format, width, height| {
+            let sample = CpuFormat::bytes_per_sample(format);
+            let chroma = ((width + 1) / 2 * ((height + 1) / 2)) as usize;
+            CpuPlanes::new(
+                format,
+                size(DevicePixels(width), DevicePixels(height)),
+                vec![0; (width * height) as usize * sample].into(),
+                vec![0; chroma * 2 * sample].into(),
+            )
+            .expect("valid CPU planes")
+        };
+        let fallback = |planes| {
+            dmabuf_image(
+                CpuFormat::Nv12,
+                (4, 2),
+                [(fd, 0, 64), (fd, 128, 64)],
+                Some(planes),
+            )
+        };
+        assert!(fallback(cpu(CpuFormat::Nv12, 4, 2)).is_ok());
+        assert!(fallback(cpu(CpuFormat::Nv12, 4, 4)).is_err());
+        assert!(fallback(cpu(CpuFormat::P010, 4, 2)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_images_compare_by_identity() {
+        use std::os::fd::AsRawFd as _;
+        let file = buffer(4096);
+        let planes = [(file.as_raw_fd(), 0, 64), (file.as_raw_fd(), 128, 64)];
+        let image = dmabuf_image(CpuFormat::Nv12, (4, 2), planes, None).expect("valid layout");
+        assert_eq!(image, image.clone());
+        let same_fds = dmabuf_image(CpuFormat::Nv12, (4, 2), planes, None).expect("valid layout");
+        assert_ne!(image, same_fds);
+        assert_eq!(
+            VideoSurface {
+                image: VideoImage::DmaBuf(image),
+                color: VideoColor::BT709
+            }
+            .bit_depth(),
+            BitDepth::Eight
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    proptest::proptest! {
+        /// Whatever layout is accepted, every byte of every row lies inside the buffer.
+        #[test]
+        fn dmabuf_image_accepts_only_planes_inside_the_buffer(
+            p010 in proptest::bool::ANY,
+            width in 1i32..300,
+            height in 1i32..300,
+            strides in (0u32..2000, 0u32..2000),
+            offsets in (0u32..200_000, 0u32..200_000),
+            len in 0u64..200_000,
+        ) {
+            use std::os::fd::AsRawFd as _;
+            let format = if p010 { CpuFormat::P010 } else { CpuFormat::Nv12 };
+            let file = buffer(len);
+            let fd = file.as_raw_fd();
+            let planes = [(fd, offsets.0, strides.0), (fd, offsets.1, strides.1)];
+            if dmabuf_image(format, (width, height), planes, None).is_ok() {
+                let sample = format.bytes_per_sample() as u64;
+                let chroma_width = (width as u64).div_ceil(2);
+                let chroma_height = (height as u64).div_ceil(2);
+                for ((_, offset, stride), row_bytes, rows) in [
+                    (planes[0], width as u64 * sample, height as u64),
+                    (planes[1], chroma_width * 2 * sample, chroma_height),
+                ] {
+                    for row in 0..rows {
+                        let start = u64::from(offset) + row * u64::from(stride);
+                        proptest::prop_assert!(start + row_bytes <= len, "row {row} ends past {len}");
+                        if row + 1 < rows {
+                            proptest::prop_assert!(row_bytes <= u64::from(stride), "rows overlap");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

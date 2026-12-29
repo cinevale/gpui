@@ -443,6 +443,7 @@ impl MetalRenderer {
             driver_info: NSProcessInfo::processInfo()
                 .operatingSystemVersionString()
                 .to_string(),
+            supports_dmabuf_video: false,
         }
     }
 

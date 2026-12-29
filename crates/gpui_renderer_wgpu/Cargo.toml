@@ -51,6 +51,10 @@ font-kit = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
 
+# Imports dmabuf video frames into Vulkan. The version wgpu-hal uses, which wgpu doesn't re-export.
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
 
@@ -66,6 +70,10 @@ gpui = { workspace = true, features = ["bench-support"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 # The no-op backend tests adapter selection without a GPU or a window.
 wgpu = { workspace = true, features = ["noop"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Makes dmabufs (memfd + udmabuf) and loads VA-API for the dmabuf import tests.
+libc.workspace = true
 
 [[bench]]
 name = "layout_line"

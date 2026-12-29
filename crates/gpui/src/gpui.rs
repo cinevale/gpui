@@ -345,6 +345,8 @@ pub use video::{
     BitDepth, ColorPrimaries, CpuFormat, CpuPlanes, SurfaceShaderColor, TransferFunction,
     VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
 };
+#[cfg(target_os = "linux")]
+pub use video::{DmaBufImage, DmaBufPlane};
 #[doc(hidden)]
 pub use view::ViewElement;
 pub use view::{AnyView, AnyWeakView, EmptyView, View};
@@ -575,4 +577,7 @@ pub struct GpuSpecs {
     pub driver_name: String,
     /// Driver version information, or the OS version for Metal.
     pub driver_info: String,
+    /// Whether the renderer draws `VideoImage::DmaBuf` frames without a copy. When it doesn't,
+    /// it draws their CPU fallback, so players should send CPU frames instead.
+    pub supports_dmabuf_video: bool,
 }
