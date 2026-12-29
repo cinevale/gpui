@@ -4,8 +4,9 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, CpuPlanes, DevicePixels, PaintSurface, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, Size, VideoImage, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BitDepth, Bounds, ContentMask, CpuFormat, CpuPlanes, DevicePixels,
+    PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, VideoImage, quad_depth,
+    quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{
@@ -21,7 +22,9 @@ use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
     kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVReturnSuccess,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSProcessInfo, NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
@@ -1240,8 +1243,13 @@ impl MetalRenderer {
                 VideoImage::PixelBuffer(buffer) => {
                     let format = CVPixelBufferGetPixelFormatType(buffer);
                     anyhow::ensure!(
-                        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                            || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                        [
+                            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                        ]
+                        .contains(&format),
                         "unsupported surface pixel format: {format:#x}"
                     );
                     buffer.clone()
@@ -1254,7 +1262,11 @@ impl MetalRenderer {
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
             );
 
-            let ycbcr_to_rgb = video.color.ycbcr_to_rgb();
+            let shader_color = video.shader_color();
+            let (y_format, cb_cr_format) = match video.bit_depth() {
+                BitDepth::Eight => (MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm),
+                BitDepth::Ten => (MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm),
+            };
 
             let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
                 let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
@@ -1283,8 +1295,8 @@ impl MetalRenderer {
                 // SAFETY: The successful create call transfers ownership of this non-null texture.
                 Ok(unsafe { CFRetained::from_raw(texture) })
             };
-            let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
-            let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
+            let y_texture = plane_texture(0, y_format)?;
+            let cb_cr_texture = plane_texture(1, cb_cr_format)?;
             let y_metal_texture =
                 CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
             let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
@@ -1307,9 +1319,9 @@ impl MetalRenderer {
                     SurfaceInputIndex::CbCrTexture as usize,
                 );
                 command_encoder.setFragmentBytes_length_atIndex(
-                    ptr::NonNull::from(&ycbcr_to_rgb).cast(),
-                    mem::size_of_val(&ycbcr_to_rgb),
-                    SurfaceInputIndex::YCbCrToRgb as usize,
+                    ptr::NonNull::from(&shader_color).cast(),
+                    mem::size_of_val(&shader_color),
+                    SurfaceInputIndex::Color as usize,
                 );
             }
             surface_textures.extend([y_texture, cb_cr_texture]);
@@ -1334,14 +1346,14 @@ impl MetalRenderer {
 /// the GPU may still be reading.
 #[derive(Default)]
 struct CpuSurfaceBuffers {
-    pool: Option<(Size<DevicePixels>, CFRetained<CVPixelBufferPool>)>,
+    pool: Option<(CpuFormat, Size<DevicePixels>, CFRetained<CVPixelBufferPool>)>,
     /// Recently drawn frames, so a redraw without a new frame doesn't copy it again.
     recent: VecDeque<(CpuPlanes, CFRetained<CVPixelBuffer>)>,
 }
 
 impl CpuSurfaceBuffers {
-    /// shortcut: one pool for the latest frame size, so surfaces of different sizes in one scene
-    /// recreate it each frame; key pools by size if that shows up in practice.
+    /// shortcut: one pool for the latest frame size and format, so surfaces of different sizes in
+    /// one scene recreate it each frame; key pools by size if that shows up in practice.
     const RECENT: usize = 4;
 
     fn buffer_for(&mut self, planes: &CpuPlanes) -> Result<CFRetained<CVPixelBuffer>> {
@@ -1349,11 +1361,16 @@ impl CpuSurfaceBuffers {
             return Ok(buffer.clone());
         }
         let size = planes.size();
+        let format = planes.format();
         let pool = match &self.pool {
-            Some((pool_size, pool)) if *pool_size == size => pool.clone(),
+            Some((pool_format, pool_size, pool))
+                if *pool_format == format && *pool_size == size =>
+            {
+                pool.clone()
+            }
             _ => {
-                let pool = Self::new_pool(size)?;
-                self.pool = Some((size, pool.clone()));
+                let pool = Self::new_pool(format, size)?;
+                self.pool = Some((format, size, pool.clone()));
                 pool
             }
         };
@@ -1378,12 +1395,18 @@ impl CpuSurfaceBuffers {
             "locking a CoreVideo buffer: status {status}"
         );
         let chroma = planes.chroma_size();
+        let sample = format.bytes_per_sample();
         for (plane, source, row_len, rows) in [
-            (0, planes.y(), size.width.0 as usize, size.height.0 as usize),
+            (
+                0,
+                planes.y(),
+                sample * size.width.0 as usize,
+                size.height.0 as usize,
+            ),
             (
                 1,
                 planes.cb_cr(),
-                2 * chroma.width.0 as usize,
+                2 * sample * chroma.width.0 as usize,
                 chroma.height.0 as usize,
             ),
         ] {
@@ -1419,8 +1442,15 @@ impl CpuSurfaceBuffers {
         Ok(buffer)
     }
 
-    fn new_pool(size: Size<DevicePixels>) -> Result<CFRetained<CVPixelBufferPool>> {
-        let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
+    fn new_pool(
+        format: CpuFormat,
+        size: Size<DevicePixels>,
+    ) -> Result<CFRetained<CVPixelBufferPool>> {
+        // The range is the shader's business, from `VideoColor`; the pixel format only sets the depth.
+        let format = CFNumber::new_i32(match format {
+            CpuFormat::Nv12 => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            CpuFormat::P010 => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        } as i32);
         let width = CFNumber::new_i32(size.width.0);
         let height = CFNumber::new_i32(size.height.0);
         // SAFETY: These keys are immutable CoreVideo constants available on our deployment targets.
@@ -1808,7 +1838,7 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
-    YCbCrToRgb = 6,
+    Color = 6,
 }
 
 #[repr(C)]
@@ -1941,16 +1971,21 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Point, VideoColor, VideoSurface, YCbCrMatrix, YCbCrRange};
+    use gpui::{
+        ColorPrimaries, Point, TransferFunction, VideoColor, VideoSurface, YCbCrMatrix, YCbCrRange,
+    };
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
         CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-        CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-        kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
-        kCVImageBufferYCbCrMatrix_SMPTE_240M_1995, kCVImageBufferYCbCrMatrixKey,
-        kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_2020,
+        kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_2020,
+        kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+        kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunctionKey,
+        kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
+        kCVImageBufferYCbCrMatrixKey, kCVPixelBufferIOSurfacePropertiesKey,
+        kCVPixelBufferMetalCompatibilityKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
 
     #[cfg(feature = "bench-support")]
@@ -1992,8 +2027,17 @@ mod tests {
         Ok(())
     }
 
-    /// A 16x16 bi-planar 4:2:0 buffer filled with one Y'CbCr value.
+    /// A 16x16 bi-planar 4:2:0 buffer filled with one 8-bit Y'CbCr value.
     fn nv12_buffer(pixel_format: u32, [y, cb, cr]: [u8; 3]) -> CFRetained<CVPixelBuffer> {
+        filled_buffer(pixel_format, &[y], &[cb, cr])
+    }
+
+    /// A 16x16 bi-planar 4:2:0 buffer with each plane filled by repeating its sample bytes.
+    fn filled_buffer(
+        pixel_format: u32,
+        y_sample: &[u8],
+        cb_cr_sample: &[u8],
+    ) -> CFRetained<CVPixelBuffer> {
         // SAFETY: Both keys are immutable CoreVideo constants available on our deployment targets.
         let keys = unsafe {
             [
@@ -2029,12 +2073,14 @@ mod tests {
                 CVPixelBufferLockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty()),
                 kCVReturnSuccess
             );
-            for (plane, pattern) in [(0, [y, y]), (1, [cb, cr])] {
+            for (plane, pattern) in [(0, y_sample), (1, cb_cr_sample)] {
                 let bytes = CVPixelBufferGetBaseAddressOfPlane(&image_buffer, plane).cast::<u8>();
                 let length = CVPixelBufferGetBytesPerRowOfPlane(&image_buffer, plane)
                     * CVPixelBufferGetHeightOfPlane(&image_buffer, plane);
-                for pair in slice::from_raw_parts_mut(bytes, length).chunks_exact_mut(2) {
-                    pair.copy_from_slice(&pattern);
+                for sample in
+                    slice::from_raw_parts_mut(bytes, length).chunks_exact_mut(pattern.len())
+                {
+                    sample.copy_from_slice(pattern);
                 }
             }
             assert_eq!(
@@ -2048,11 +2094,146 @@ mod tests {
     fn cpu_planes(width: i32, height: i32, [y, cb, cr]: [u8; 3]) -> CpuPlanes {
         let chroma_pairs = ((width + 1) / 2 * ((height + 1) / 2)) as usize;
         CpuPlanes::new(
+            CpuFormat::Nv12,
             size(DevicePixels(width), DevicePixels(height)),
             vec![y; (width * height) as usize].into(),
             [cb, cr].repeat(chroma_pairs).into(),
         )
         .unwrap()
+    }
+
+    /// 10-bit codes as P010 sample bytes: little endian, in the high bits.
+    fn p010_bytes(codes: &[u16]) -> Vec<u8> {
+        codes
+            .iter()
+            .flat_map(|code| (code << 6).to_le_bytes())
+            .collect()
+    }
+
+    /// Encodes non-linear BT.2020 RGB as limited-range 10-bit Y'CbCr codes.
+    fn bt2020_limited_10_bit([r, g, b]: [f64; 3]) -> [u16; 3] {
+        let (kr, kb) = (0.2627, 0.0593);
+        let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+        let cb = (b - y) / (2.0 * (1.0 - kb));
+        let cr = (r - y) / (2.0 * (1.0 - kr));
+        [64.0 + 876.0 * y, 512.0 + 896.0 * cb, 512.0 + 896.0 * cr]
+            .map(|code| code.round().clamp(0.0, 1023.0) as u16)
+    }
+
+    fn nits_to_pq(nits: f64) -> f64 {
+        let (m1, m2, c1, c2, c3) = (0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875);
+        let y = (nits / 10000.0).powf(m1);
+        ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+    }
+
+    /// What an SDR target shows for `nits` below the tone mapping knee.
+    fn sdr_code(nits: f64) -> u8 {
+        ((nits / 203.0).min(1.0).powf(1.0 / 2.4) * 255.0).round() as u8
+    }
+
+    #[test]
+    fn render_hdr_surfaces_tone_mapped_to_sdr() {
+        // BT.709 colours as linear BT.2020 light: the columns of the BT.709 to BT.2020 matrix.
+        let bt709_red_in_bt2020 = [0.6274, 0.0691, 0.0164];
+        let bt709_green_in_bt2020 = [0.3293, 0.9195, 0.0880];
+        let hlg_grey_nits = {
+            let scene: f64 = 0.25 / 3.0;
+            1000.0 * scene.powf(0.2) * scene
+        };
+        let cases = [
+            // (transfer, non-linear BT.2020 RGB, expected RGB on an SDR target)
+            (TransferFunction::Pq, [0.0; 3], [0, 0, 0]),
+            (
+                TransferFunction::Pq,
+                [nits_to_pq(20.0); 3],
+                [sdr_code(20.0); 3],
+            ),
+            (
+                TransferFunction::Pq,
+                bt709_red_in_bt2020.map(|share| nits_to_pq(20.0 * share)),
+                [sdr_code(20.0), 0, 0],
+            ),
+            // Above the source peak and at PQ's maximum, highlights reach SDR white.
+            (TransferFunction::Pq, [nits_to_pq(1000.0); 3], [255; 3]),
+            (TransferFunction::Pq, [1.0; 3], [255; 3]),
+            (
+                TransferFunction::Hlg,
+                [0.5; 3],
+                [sdr_code(hlg_grey_nits); 3],
+            ),
+            (
+                TransferFunction::Sdr,
+                bt709_green_in_bt2020.map(|share: f64| share.powf(1.0 / 2.4)),
+                [0, 255, 0],
+            ),
+        ];
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        for (transfer, rgb, expected) in cases {
+            let [y, cb, cr] = bt2020_limited_10_bit(rgb);
+            let color = VideoColor {
+                matrix: YCbCrMatrix::Bt2020Ncl,
+                range: YCbCrRange::Limited,
+                primaries: ColorPrimaries::Bt2020,
+                transfer,
+            };
+            let cpu_frame = VideoSurface {
+                image: VideoImage::Cpu(
+                    CpuPlanes::new(
+                        CpuFormat::P010,
+                        size(DevicePixels(16), DevicePixels(16)),
+                        p010_bytes(&[y; 16 * 16]).into(),
+                        p010_bytes(&[cb, cr].repeat(8 * 8)).into(),
+                    )
+                    .unwrap(),
+                ),
+                color,
+            };
+            // The same frame as a tagged 10-bit CoreVideo buffer, as a hardware decoder hands it over.
+            let buffer = filled_buffer(
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                &p010_bytes(&[y]),
+                &p010_bytes(&[cb, cr]),
+            );
+            // SAFETY: The keys and values are live CFStrings, retained by the buffer.
+            unsafe {
+                for (key, value) in [
+                    (
+                        kCVImageBufferYCbCrMatrixKey,
+                        kCVImageBufferYCbCrMatrix_ITU_R_2020,
+                    ),
+                    (
+                        kCVImageBufferColorPrimariesKey,
+                        kCVImageBufferColorPrimaries_ITU_R_2020,
+                    ),
+                    (
+                        kCVImageBufferTransferFunctionKey,
+                        match transfer {
+                            TransferFunction::Pq => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                            TransferFunction::Hlg => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+                            TransferFunction::Sdr => kCVImageBufferTransferFunction_ITU_R_2020,
+                        },
+                    ),
+                ] {
+                    buffer.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
+                }
+            }
+            let tagged = VideoSurface::from(buffer);
+            assert_eq!(tagged.color, color);
+            for surface in [cpu_frame, tagged] {
+                let [red, green, blue, alpha] = render_surface(&mut renderer, surface);
+                for (actual, expected) in [red, green, blue].into_iter().zip(expected) {
+                    assert!(
+                        actual.abs_diff(expected) <= 3,
+                        "{transfer:?} {rgb:?}: got {:?}, expected {expected:?}",
+                        [red, green, blue],
+                    );
+                }
+                assert_eq!(alpha, 255);
+            }
+        }
     }
 
     /// Draws `surface` over a 16x16 target and returns its first pixel as RGBA.
@@ -2084,8 +2265,8 @@ mod tests {
         let frame = VideoSurface {
             image: VideoImage::Cpu(cpu_planes(16, 16, [128; 3])),
             color: VideoColor {
-                matrix: YCbCrMatrix::Bt709,
                 range: YCbCrRange::Full,
+                ..VideoColor::BT709
             },
         };
         render_surface(&mut renderer, frame.clone());
@@ -2184,6 +2365,7 @@ mod tests {
                         color: VideoColor {
                             matrix: video_matrix,
                             range,
+                            ..VideoColor::BT709
                         },
                     };
                     for surface in [image_buffer.into(), cpu_frame] {

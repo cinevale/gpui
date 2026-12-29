@@ -1543,6 +1543,97 @@ struct SurfaceParams {
     bounds: Bounds,
     content_mask: Bounds,
     ycbcr_to_rgb: mat4x4<f32>,
+    transfer: u32,
+    bt2020_primaries: u32,
+    packed_16_bit: u32,
+    pad: u32,
+}
+
+const TRANSFER_SDR: u32 = 0u;
+const TRANSFER_PQ: u32 = 1u;
+const TRANSFER_HLG: u32 = 2u;
+// HDR reference white (ITU-R BT.2408) is drawn as SDR white.
+const SDR_WHITE_NITS: f32 = 203.0;
+// shortcut: assumes HDR sources peak at 1000 nits; use mastering metadata when frames carry it.
+const HDR_PEAK_NITS: f32 = 1000.0;
+
+fn pq_to_nits(e: f32) -> f32 {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let p = pow(max(e, 0.0), 1.0 / m2);
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+fn nits_to_pq(nits: f32) -> f32 {
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let y = pow(clamp(nits / 10000.0, 0.0, 1.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+// ITU-R BT.2390 EETF: compresses [0, HDR_PEAK_NITS] into [0, SDR_WHITE_NITS] in PQ space,
+// leaving everything below the knee unchanged.
+fn tone_map_nits(nits: f32) -> f32 {
+    let source_max = nits_to_pq(HDR_PEAK_NITS);
+    var e = min(nits_to_pq(nits) / source_max, 1.0);
+    let max_lum = nits_to_pq(SDR_WHITE_NITS) / source_max;
+    let knee = 1.5 * max_lum - 0.5;
+    if (e > knee) {
+        let t = (e - knee) / (1.0 - knee);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        e = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee)
+            + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    }
+    return pq_to_nits(e * source_max);
+}
+
+fn hlg_to_nits(e: vec3<f32>) -> vec3<f32> {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    let scene = select((exp((e - c) / a) + b) / 12.0, e * e / 3.0, e <= vec3<f32>(0.5));
+    // The BT.2100 OOTF for a display peaking at HDR_PEAK_NITS (system gamma 1.2).
+    let luminance = dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593));
+    return HDR_PEAK_NITS * pow(max(luminance, 1e-6), 0.2) * scene;
+}
+
+// Non-linear RGB in the source's primaries to non-linear BT.709 RGB for an SDR target.
+fn video_to_display(rgb: vec3<f32>) -> vec3<f32> {
+    let transfer = surface_locals.transfer;
+    if (transfer == TRANSFER_SDR && surface_locals.bt2020_primaries == 0u) {
+        return rgb;
+    }
+    var nits: vec3<f32>;
+    if (transfer == TRANSFER_PQ) {
+        nits = vec3<f32>(pq_to_nits(rgb.r), pq_to_nits(rgb.g), pq_to_nits(rgb.b));
+    } else if (transfer == TRANSFER_HLG) {
+        nits = hlg_to_nits(max(rgb, vec3<f32>(0.0)));
+    } else {
+        nits = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(2.4)) * SDR_WHITE_NITS;
+    }
+    if (surface_locals.bt2020_primaries != 0u) {
+        let bt2020_to_bt709 = mat3x3<f32>(
+            vec3<f32>(1.6605, -0.1246, -0.0182),
+            vec3<f32>(-0.5876, 1.1329, -0.1006),
+            vec3<f32>(-0.0728, -0.0083, 1.1187),
+        );
+        nits = max(bt2020_to_bt709 * nits, vec3<f32>(0.0));
+    }
+    if (transfer != TRANSFER_SDR) {
+        // Scaling by the brightest channel keeps hues while compressing highlights.
+        let peak = max(max(nits.r, nits.g), nits.b);
+        if (peak > 0.0) {
+            nits *= tone_map_nits(peak) / peak;
+        }
+    }
+    return pow(clamp(nits / SDR_WHITE_NITS, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.4));
 }
 
 @group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
@@ -1569,10 +1660,19 @@ fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
 
 @fragment
 fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let y_cb_cr = vec4<f32>(
-        textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r,
-        textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
-        1.0);
+    let y_sample = textureSampleLevel(t_y, s_surface, input.texture_position, 0.0);
+    let cb_cr_sample = textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0);
+    var y_cb_cr = vec4<f32>(y_sample.r, cb_cr_sample.rg, 1.0);
+    if (surface_locals.packed_16_bit != 0u) {
+        // Filtering is linear, so filtered (low, high) bytes recombine into the filtered value.
+        let bytes_to_16_bit = vec2<f32>(255.0, 65280.0) / 65535.0;
+        y_cb_cr = vec4<f32>(
+            dot(y_sample.rg, bytes_to_16_bit),
+            dot(cb_cr_sample.rg, bytes_to_16_bit),
+            dot(cb_cr_sample.ba, bytes_to_16_bit),
+            1.0);
+    }
 
-    return surface_locals.ycbcr_to_rgb * y_cb_cr;
+    let rgb = surface_locals.ycbcr_to_rgb * y_cb_cr;
+    return vec4<f32>(video_to_display(rgb.rgb), 1.0);
 }

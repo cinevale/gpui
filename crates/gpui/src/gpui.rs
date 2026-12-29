@@ -342,7 +342,10 @@ pub use text_system::{
 };
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
-pub use video::{CpuPlanes, VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange};
+pub use video::{
+    BitDepth, ColorPrimaries, CpuFormat, CpuPlanes, SurfaceShaderColor, TransferFunction,
+    VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
+};
 #[doc(hidden)]
 pub use view::ViewElement;
 pub use view::{AnyView, AnyWeakView, EmptyView, View};

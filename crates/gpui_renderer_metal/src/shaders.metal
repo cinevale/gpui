@@ -959,19 +959,105 @@ vertex SurfaceVertexOutput surface_vertex(
       texture_position};
 }
 
+// Must match `gpui::SurfaceShaderColor`.
+struct SurfaceShaderColor {
+  float4x4 ycbcr_to_rgb;
+  uint transfer;
+  uint bt2020_primaries;
+  uint packed_16_bit;
+  uint pad;
+};
+
+constant uint TRANSFER_SDR = 0;
+constant uint TRANSFER_PQ = 1;
+constant uint TRANSFER_HLG = 2;
+// HDR reference white (ITU-R BT.2408) is drawn as SDR white.
+constant float SDR_WHITE_NITS = 203.0;
+// shortcut: assumes HDR sources peak at 1000 nits; use mastering metadata when frames carry it.
+constant float HDR_PEAK_NITS = 1000.0;
+
+float pq_to_nits(float e) {
+  const float m1 = 0.1593017578125, m2 = 78.84375;
+  const float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+  float p = pow(max(e, 0.0), 1.0 / m2);
+  return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+float nits_to_pq(float nits) {
+  const float m1 = 0.1593017578125, m2 = 78.84375;
+  const float c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+  float y = pow(clamp(nits / 10000.0, 0.0, 1.0), m1);
+  return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+// ITU-R BT.2390 EETF: compresses [0, HDR_PEAK_NITS] into [0, SDR_WHITE_NITS] in PQ space,
+// leaving everything below the knee unchanged.
+float tone_map_nits(float nits) {
+  float source_max = nits_to_pq(HDR_PEAK_NITS);
+  float e = min(nits_to_pq(nits) / source_max, 1.0);
+  float max_lum = nits_to_pq(SDR_WHITE_NITS) / source_max;
+  float knee = 1.5 * max_lum - 0.5;
+  if (e > knee) {
+    float t = (e - knee) / (1.0 - knee);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    e = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) +
+        (-2.0 * t3 + 3.0 * t2) * max_lum;
+  }
+  return pq_to_nits(e * source_max);
+}
+
+float3 hlg_to_nits(float3 e) {
+  const float a = 0.17883277, b = 0.28466892, c = 0.55991073;
+  float3 scene = select((exp((e - c) / a) + b) / 12.0, e * e / 3.0, e <= 0.5);
+  // The BT.2100 OOTF for a display peaking at HDR_PEAK_NITS (system gamma 1.2).
+  float luminance = dot(scene, float3(0.2627, 0.6780, 0.0593));
+  return HDR_PEAK_NITS * pow(max(luminance, 1e-6), 0.2) * scene;
+}
+
+// Non-linear RGB in the source's primaries to non-linear BT.709 RGB for an SDR target.
+float3 video_to_display(float3 rgb, constant SurfaceShaderColor &color) {
+  if (color.transfer == TRANSFER_SDR && color.bt2020_primaries == 0) {
+    return rgb;
+  }
+  float3 nits;
+  if (color.transfer == TRANSFER_PQ) {
+    nits = float3(pq_to_nits(rgb.r), pq_to_nits(rgb.g), pq_to_nits(rgb.b));
+  } else if (color.transfer == TRANSFER_HLG) {
+    nits = hlg_to_nits(max(rgb, 0.0));
+  } else {
+    nits = pow(max(rgb, 0.0), 2.4) * SDR_WHITE_NITS;
+  }
+  if (color.bt2020_primaries != 0) {
+    const float3x3 bt2020_to_bt709 = float3x3(float3(1.6605, -0.1246, -0.0182),
+                                              float3(-0.5876, 1.1329, -0.1006),
+                                              float3(-0.0728, -0.0083, 1.1187));
+    nits = max(bt2020_to_bt709 * nits, 0.0);
+  }
+  if (color.transfer != TRANSFER_SDR) {
+    // Scaling by the brightest channel keeps hues while compressing highlights.
+    float peak = max(max(nits.r, nits.g), nits.b);
+    if (peak > 0.0) {
+      nits *= tone_map_nits(peak) / peak;
+    }
+  }
+  return pow(clamp(nits / SDR_WHITE_NITS, 0.0, 1.0), 1.0 / 2.4);
+}
+
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                                  texture2d<float> y_texture
                                  [[texture(SurfaceInputIndex_YTexture)]],
                                  texture2d<float> cb_cr_texture
                                  [[texture(SurfaceInputIndex_CbCrTexture)]],
-                                 constant float4x4 &ycbcr_to_rgb
-                                 [[buffer(SurfaceInputIndex_YCbCrToRgb)]]) {
+                                 constant SurfaceShaderColor &color
+                                 [[buffer(SurfaceInputIndex_Color)]]) {
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
   float4 ycbcr = float4(
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
-  return ycbcr_to_rgb * ycbcr;
+  float4 rgb = color.ycbcr_to_rgb * ycbcr;
+  return float4(video_to_display(rgb.rgb, color), 1.0);
 }
 
 struct NativeViewVertexOutput {
