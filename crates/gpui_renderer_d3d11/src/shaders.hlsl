@@ -1425,3 +1425,147 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces (video frames)
+**
+*/
+
+// Must match `SurfaceInstance` in directx_renderer.rs. The Y'CbCr matrix is four columns rather than a
+// `float4x4`, so it doesn't depend on HLSL's matrix packing.
+struct Surface {
+    Bounds bounds;
+    Bounds content_mask;
+    float4 ycbcr_to_rgb_y;
+    float4 ycbcr_to_rgb_cb;
+    float4 ycbcr_to_rgb_cr;
+    float4 ycbcr_to_rgb_offset;
+    uint transfer;
+    uint bt2020_primaries;
+    uint packed_16_bit;
+    uint pad;
+};
+
+struct SurfaceFragmentInput {
+    nointerpolation uint surface_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float2 texture_position: POSITION;
+};
+
+StructuredBuffer<Surface> surfaces: register(t1);
+// The Y plane is bound to `t_sprite` (t0).
+Texture2D<float4> t_cb_cr: register(t2);
+
+static const uint TRANSFER_SDR = 0u;
+static const uint TRANSFER_PQ = 1u;
+static const uint TRANSFER_HLG = 2u;
+// HDR reference white (ITU-R BT.2408) is drawn as SDR white.
+static const float SDR_WHITE_NITS = 203.0;
+// shortcut: assumes HDR sources peak at 1000 nits; use mastering metadata when frames carry it.
+static const float HDR_PEAK_NITS = 1000.0;
+
+float pq_to_nits(float e) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float p = pow(max(e, 0.0), 1.0 / m2);
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+float nits_to_pq(float nits) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float y = pow(saturate(nits / 10000.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+// ITU-R BT.2390 EETF: compresses [0, HDR_PEAK_NITS] into [0, SDR_WHITE_NITS] in PQ space,
+// leaving everything below the knee unchanged.
+float tone_map_nits(float nits) {
+    float source_max = nits_to_pq(HDR_PEAK_NITS);
+    float e = min(nits_to_pq(nits) / source_max, 1.0);
+    float max_lum = nits_to_pq(SDR_WHITE_NITS) / source_max;
+    float knee = 1.5 * max_lum - 0.5;
+    if (e > knee) {
+        float t = (e - knee) / (1.0 - knee);
+        float t2 = t * t;
+        float t3 = t2 * t;
+        e = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee)
+            + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    }
+    return pq_to_nits(e * source_max);
+}
+
+float hlg_component_to_scene(float e) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    return e <= 0.5 ? e * e / 3.0 : (exp((e - c) / a) + b) / 12.0;
+}
+
+float3 hlg_to_nits(float3 e) {
+    float3 scene = float3(
+        hlg_component_to_scene(e.r), hlg_component_to_scene(e.g), hlg_component_to_scene(e.b));
+    // The BT.2100 OOTF for a display peaking at HDR_PEAK_NITS (system gamma 1.2).
+    float luminance = dot(scene, float3(0.2627, 0.6780, 0.0593));
+    return HDR_PEAK_NITS * pow(max(luminance, 1e-6), 0.2) * scene;
+}
+
+// Non-linear RGB in the source's primaries to non-linear BT.709 RGB for an SDR target.
+float3 video_to_display(float3 rgb, Surface surface) {
+    if (surface.transfer == TRANSFER_SDR && surface.bt2020_primaries == 0u) {
+        return rgb;
+    }
+    float3 nits;
+    if (surface.transfer == TRANSFER_PQ) {
+        nits = float3(pq_to_nits(rgb.r), pq_to_nits(rgb.g), pq_to_nits(rgb.b));
+    } else if (surface.transfer == TRANSFER_HLG) {
+        nits = hlg_to_nits(max(rgb, 0.0));
+    } else {
+        nits = pow(max(rgb, 0.0), float3(2.4, 2.4, 2.4)) * SDR_WHITE_NITS;
+    }
+    if (surface.bt2020_primaries != 0u) {
+        // BT.2020 to BT.709, one output channel per row.
+        nits = max(float3(
+            dot(nits, float3(1.6605, -0.5876, -0.0728)),
+            dot(nits, float3(-0.1246, 1.1329, -0.0083)),
+            dot(nits, float3(-0.0182, -0.1006, 1.1187))), 0.0);
+    }
+    if (surface.transfer != TRANSFER_SDR) {
+        // Scaling by the brightest channel keeps hues while compressing highlights.
+        float peak = max(max(nits.r, nits.g), nits.b);
+        if (peak > 0.0) {
+            nits *= tone_map_nits(peak) / peak;
+        }
+    }
+    return pow(saturate(nits / SDR_WHITE_NITS), float3(1.0 / 2.4, 1.0 / 2.4, 1.0 / 2.4));
+}
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    Surface surface = surfaces[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, surface.bounds, surface.content_mask);
+
+    SurfaceFragmentInput output;
+    output.surface_id = surface_id;
+    output.position = to_device_position_impl(vertex.position);
+    // The whole texture is drawn, so sample at the vertex's position within the unclipped bounds.
+    output.texture_position = vertex.unit_vertex;
+    return output;
+}
+
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    Surface surface = surfaces[input.surface_id];
+    float y = t_sprite.Sample(s_sprite, input.texture_position).r;
+    float2 cb_cr = t_cb_cr.Sample(s_sprite, input.texture_position).rg;
+    float3 rgb = (surface.ycbcr_to_rgb_y * y + surface.ycbcr_to_rgb_cb * cb_cr.x
+        + surface.ycbcr_to_rgb_cr * cb_cr.y + surface.ycbcr_to_rgb_offset).rgb;
+    return float4(video_to_display(rgb, surface), 1.0);
+}
