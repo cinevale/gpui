@@ -4,18 +4,23 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, CpuPlanes, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, VideoImage, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
-use objc2_core_foundation::{CFRetained, CFString, CGSize};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGSize,
+};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
-    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSProcessInfo, NSRange, NSString};
@@ -37,7 +42,6 @@ use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
-#[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, rc::Rc, slice, sync::Arc};
 
@@ -146,6 +150,7 @@ pub struct MetalRenderer {
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    cpu_surfaces: CpuSurfaceBuffers,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -404,6 +409,7 @@ impl MetalRenderer {
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
+            cpu_surfaces: CpuSurfaceBuffers::default(),
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
         })
@@ -1229,13 +1235,26 @@ impl MetalRenderer {
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            let video = &surface.surface;
+            let image_buffer = match &video.image {
+                VideoImage::PixelBuffer(buffer) => {
+                    let format = CVPixelBufferGetPixelFormatType(buffer);
+                    anyhow::ensure!(
+                        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                            || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                        "unsupported surface pixel format: {format:#x}"
+                    );
+                    buffer.clone()
+                }
+                VideoImage::Cpu(planes) => self.cpu_surfaces.buffer_for(planes)?,
+            };
+            let image_buffer = &image_buffer;
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
             );
 
-            let ycbcr_to_rgb = ycbcr_to_rgb(image_buffer)?;
+            let ycbcr_to_rgb = video.color.ycbcr_to_rgb();
 
             let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
                 let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
@@ -1310,51 +1329,138 @@ impl MetalRenderer {
     }
 }
 
-/// The column-major matrix taking a bi-planar 4:2:0 buffer's sampled `(y, cb, cr, 1)` to RGB,
-/// from its range (pixel format) and its tagged Y'CbCr matrix (BT.601 when untagged).
-fn ycbcr_to_rgb(image_buffer: &CVPixelBuffer) -> Result<[[f32; 4]; 4]> {
-    // Y' = y_scale * y + y_offset and C' = c_scale * c + c_offset, with Y' in [0, 1] and C' in [-0.5, 0.5].
-    let (y_scale, y_offset, c_scale, c_offset) = match CVPixelBufferGetPixelFormatType(image_buffer)
-    {
-        format if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => {
-            (1.0, 0.0, 1.0, -128.0 / 255.0)
+/// CoreVideo copies of CPU video frames, so they draw through the same texture cache as decoded
+/// buffers. Pool buffers are only handed out again once released, so a copy never overwrites a frame
+/// the GPU may still be reading.
+#[derive(Default)]
+struct CpuSurfaceBuffers {
+    pool: Option<(Size<DevicePixels>, CFRetained<CVPixelBufferPool>)>,
+    /// Recently drawn frames, so a redraw without a new frame doesn't copy it again.
+    recent: VecDeque<(CpuPlanes, CFRetained<CVPixelBuffer>)>,
+}
+
+impl CpuSurfaceBuffers {
+    /// shortcut: one pool for the latest frame size, so surfaces of different sizes in one scene
+    /// recreate it each frame; key pools by size if that shows up in practice.
+    const RECENT: usize = 4;
+
+    fn buffer_for(&mut self, planes: &CpuPlanes) -> Result<CFRetained<CVPixelBuffer>> {
+        if let Some((_, buffer)) = self.recent.iter().find(|(recent, _)| recent == planes) {
+            return Ok(buffer.clone());
         }
-        format if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => {
-            (255.0 / 219.0, -16.0 / 219.0, 255.0 / 224.0, -128.0 / 224.0)
+        let size = planes.size();
+        let pool = match &self.pool {
+            Some((pool_size, pool)) if *pool_size == size => pool.clone(),
+            _ => {
+                let pool = Self::new_pool(size)?;
+                self.pool = Some((size, pool.clone()));
+                pool
+            }
+        };
+        let mut buffer = ptr::null_mut();
+        // SAFETY: The pool is live and the output pointer is writable.
+        let status = unsafe {
+            CVPixelBufferPool::create_pixel_buffer(None, &pool, ptr::NonNull::from(&mut buffer))
+        };
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "creating a CoreVideo buffer for a video frame: status {status}"
+        );
+        let buffer = ptr::NonNull::new(buffer).context("creating a CoreVideo buffer")?;
+        // SAFETY: The successful create call transfers ownership of this non-null buffer.
+        let buffer = unsafe { CFRetained::from_raw(buffer) };
+
+        // SAFETY: The buffer is live; it is unlocked below before it is shared.
+        let status =
+            unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::empty()) };
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "locking a CoreVideo buffer: status {status}"
+        );
+        let chroma = planes.chroma_size();
+        for (plane, source, row_len, rows) in [
+            (0, planes.y(), size.width.0 as usize, size.height.0 as usize),
+            (
+                1,
+                planes.cb_cr(),
+                2 * chroma.width.0 as usize,
+                chroma.height.0 as usize,
+            ),
+        ] {
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
+            let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
+            anyhow::ensure!(
+                !base.is_null()
+                    && stride >= row_len
+                    && CVPixelBufferGetHeightOfPlane(&buffer, plane) >= rows,
+                "CoreVideo buffer plane {plane} is smaller than the video frame"
+            );
+            // SAFETY: The buffer is locked, and its plane holds `rows` rows of `stride` bytes, checked above.
+            let destination = unsafe { slice::from_raw_parts_mut(base, stride * rows) };
+            for (destination, source) in destination
+                .chunks_exact_mut(stride)
+                .zip(source.chunks_exact(row_len))
+            {
+                destination[..row_len].copy_from_slice(source);
+            }
         }
-        format => anyhow::bail!("unsupported surface pixel format: {format:#x}"),
-    };
-    // SAFETY: A null attachment mode pointer is allowed, and the key is an immutable CoreVideo constant.
-    let matrix = unsafe { image_buffer.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut()) };
-    let is = |name: &CFString| matrix.as_deref() == Some(&**name);
-    // SAFETY: These are immutable CoreVideo constants available on our deployment targets.
-    let (kr, kb) = unsafe {
-        if is(kCVImageBufferYCbCrMatrix_ITU_R_709_2) {
-            (0.2126, 0.0722)
-        } else if is(kCVImageBufferYCbCrMatrix_ITU_R_2020) {
-            (0.2627, 0.0593)
-        } else if is(kCVImageBufferYCbCrMatrix_SMPTE_240M_1995) {
-            (0.212, 0.087)
-        } else {
-            (0.299, 0.114)
+        // SAFETY: The buffer was locked above with the same flags.
+        let status =
+            unsafe { CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::empty()) };
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "unlocking a CoreVideo buffer: status {status}"
+        );
+
+        if self.recent.len() == Self::RECENT {
+            self.recent.pop_front();
         }
-    };
-    let kg = 1.0 - kr - kb;
-    let cr_to_r = 2.0 * (1.0 - kr);
-    let cb_to_b = 2.0 * (1.0 - kb);
-    let cb_to_g = -cb_to_b * kb / kg;
-    let cr_to_g = -cr_to_r * kr / kg;
-    Ok([
-        [y_scale, y_scale, y_scale, 0.0],
-        [0.0, cb_to_g * c_scale, cb_to_b * c_scale, 0.0],
-        [cr_to_r * c_scale, cr_to_g * c_scale, 0.0, 0.0],
-        [
-            y_offset + cr_to_r * c_offset,
-            y_offset + (cb_to_g + cr_to_g) * c_offset,
-            y_offset + cb_to_b * c_offset,
-            1.0,
-        ],
-    ])
+        self.recent.push_back((planes.clone(), buffer.clone()));
+        Ok(buffer)
+    }
+
+    fn new_pool(size: Size<DevicePixels>) -> Result<CFRetained<CVPixelBufferPool>> {
+        let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
+        let width = CFNumber::new_i32(size.width.0);
+        let height = CFNumber::new_i32(size.height.0);
+        // SAFETY: These keys are immutable CoreVideo constants available on our deployment targets.
+        let keys = unsafe {
+            [
+                kCVPixelBufferPixelFormatTypeKey,
+                kCVPixelBufferWidthKey,
+                kCVPixelBufferHeightKey,
+                kCVPixelBufferIOSurfacePropertiesKey,
+                kCVPixelBufferMetalCompatibilityKey,
+            ]
+        };
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &keys,
+            &[
+                &format,
+                &width,
+                &height,
+                &CFDictionary::<CFType, CFType>::empty(),
+                CFBoolean::new(true),
+            ],
+        );
+        let mut pool = ptr::null_mut();
+        // SAFETY: The attributes are a live dictionary and the output pointer is writable.
+        let status = unsafe {
+            CVPixelBufferPool::create(
+                None,
+                None,
+                Some(attributes.as_opaque()),
+                ptr::NonNull::from(&mut pool),
+            )
+        };
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "creating a CoreVideo buffer pool for {size:?} video frames: status {status}"
+        );
+        let pool = ptr::NonNull::new(pool).context("creating a CoreVideo buffer pool")?;
+        // SAFETY: The successful create call transfers ownership of this non-null pool.
+        Ok(unsafe { CFRetained::from_raw(pool) })
+    }
 }
 
 fn new_command_encoder_for_texture(
@@ -1835,15 +1941,16 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Point;
+    use gpui::{Point, VideoColor, VideoSurface, YCbCrMatrix, YCbCrRange};
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
         CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
         kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
-        kCVImageBufferYCbCrMatrixKey, kCVPixelBufferIOSurfacePropertiesKey,
-        kCVPixelBufferMetalCompatibilityKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVImageBufferYCbCrMatrix_SMPTE_240M_1995, kCVImageBufferYCbCrMatrixKey,
+        kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
 
     #[cfg(feature = "bench-support")]
@@ -1938,6 +2045,56 @@ mod tests {
         image_buffer
     }
 
+    fn cpu_planes(width: i32, height: i32, [y, cb, cr]: [u8; 3]) -> CpuPlanes {
+        let chroma_pairs = ((width + 1) / 2 * ((height + 1) / 2)) as usize;
+        CpuPlanes::new(
+            size(DevicePixels(width), DevicePixels(height)),
+            vec![y; (width * height) as usize].into(),
+            [cb, cr].repeat(chroma_pairs).into(),
+        )
+        .unwrap()
+    }
+
+    /// Draws `surface` over a 16x16 target and returns its first pixel as RGBA.
+    fn render_surface(renderer: &mut MetalRenderer, surface: VideoSurface) -> [u8; 4] {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            surface,
+        });
+        scene.finish();
+        let image = renderer
+            .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
+            .unwrap();
+        let [blue, green, red, alpha] = image.pixels()[0];
+        [red, green, blue, alpha]
+    }
+
+    #[test]
+    fn redrawing_a_cpu_frame_reuses_its_copy() {
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let frame = VideoSurface {
+            image: VideoImage::Cpu(cpu_planes(16, 16, [128; 3])),
+            color: VideoColor {
+                matrix: YCbCrMatrix::Bt709,
+                range: YCbCrRange::Full,
+            },
+        };
+        render_surface(&mut renderer, frame.clone());
+        let copy = renderer.cpu_surfaces.recent[0].1.clone();
+        render_surface(&mut renderer, frame);
+        assert_eq!(renderer.cpu_surfaces.recent.len(), 1);
+        assert_eq!(renderer.cpu_surfaces.recent[0].1, copy);
+    }
+
     #[test]
     fn render_core_video_surface_colour() {
         // Encoded here with the forward equations, independently of the renderer's inverse.
@@ -1960,15 +2117,25 @@ mod tests {
         // SAFETY: These are immutable CoreVideo constants available on our deployment targets.
         let matrices = unsafe {
             [
-                (None, (0.299, 0.114)),
-                (Some(kCVImageBufferYCbCrMatrix_ITU_R_601_4), (0.299, 0.114)),
+                (None, YCbCrMatrix::Bt601, (0.299, 0.114)),
+                (
+                    Some(kCVImageBufferYCbCrMatrix_ITU_R_601_4),
+                    YCbCrMatrix::Bt601,
+                    (0.299, 0.114),
+                ),
                 (
                     Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+                    YCbCrMatrix::Bt709,
                     (0.2126, 0.0722),
                 ),
-                (Some(kCVImageBufferYCbCrMatrix_ITU_R_2020), (0.2627, 0.0593)),
+                (
+                    Some(kCVImageBufferYCbCrMatrix_ITU_R_2020),
+                    YCbCrMatrix::Bt2020Ncl,
+                    (0.2627, 0.0593),
+                ),
                 (
                     Some(kCVImageBufferYCbCrMatrix_SMPTE_240M_1995),
+                    YCbCrMatrix::Smpte240m,
                     (0.212, 0.087),
                 ),
             ]
@@ -1985,14 +2152,22 @@ mod tests {
         let mut renderer =
             MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
                 .unwrap();
-        for (pixel_format, limited) in [
-            (kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, false),
-            (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, true),
+        for (pixel_format, range, limited) in [
+            (
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                YCbCrRange::Full,
+                false,
+            ),
+            (
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                YCbCrRange::Limited,
+                true,
+            ),
         ] {
-            for (matrix, coefficients) in matrices {
+            for (matrix, video_matrix, coefficients) in matrices {
                 for rgb in colours {
-                    let image_buffer =
-                        nv12_buffer(pixel_format, encode(rgb, coefficients, limited));
+                    let ycbcr = encode(rgb, coefficients, limited);
+                    let image_buffer = nv12_buffer(pixel_format, ycbcr);
                     if let Some(matrix) = matrix {
                         // SAFETY: The key and value are live CFStrings, retained by the buffer.
                         unsafe {
@@ -2003,31 +2178,26 @@ mod tests {
                             );
                         }
                     }
-                    let bounds = Bounds {
-                        origin: Point::default(),
-                        size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+                    // An odd size, so chroma rounds up and rows are narrower than CoreVideo's stride.
+                    let cpu_frame = VideoSurface {
+                        image: VideoImage::Cpu(cpu_planes(15, 15, ycbcr)),
+                        color: VideoColor {
+                            matrix: video_matrix,
+                            range,
+                        },
                     };
-                    let mut scene = Scene::default();
-                    scene.insert_primitive(PaintSurface {
-                        order: 0,
-                        bounds,
-                        content_mask: ContentMask { bounds },
-                        image_buffer,
-                    });
-                    scene.finish();
-                    let image = renderer
-                        .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
-                        .unwrap();
-                    let expected = rgb.map(|value| (value * 255.0).round() as u8);
-                    let [blue, green, red, alpha] = image.pixels()[0];
-                    for (actual, expected) in [red, green, blue].into_iter().zip(expected) {
-                        assert!(
-                            actual.abs_diff(expected) <= 3,
-                            "{pixel_format:#x} {coefficients:?} {rgb:?}: got {:?}, expected {expected:?}",
-                            [red, green, blue],
-                        );
+                    for surface in [image_buffer.into(), cpu_frame] {
+                        let [red, green, blue, alpha] = render_surface(&mut renderer, surface);
+                        let expected = rgb.map(|value| (value * 255.0).round() as u8);
+                        for (actual, expected) in [red, green, blue].into_iter().zip(expected) {
+                            assert!(
+                                actual.abs_diff(expected) <= 3,
+                                "{pixel_format:#x} {coefficients:?} {rgb:?}: got {:?}, expected {expected:?}",
+                                [red, green, blue],
+                            );
+                        }
+                        assert_eq!(alpha, 255);
                     }
-                    assert_eq!(alpha, 255);
                 }
             }
         }
@@ -2046,7 +2216,7 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            surface: image_buffer.clone().into(),
         });
         drop(image_buffer);
         scene.finish();
