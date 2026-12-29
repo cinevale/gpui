@@ -403,6 +403,140 @@ mod tests {
     }
 
     #[test]
+    fn headless_renderer_draws_cpu_video_frames() -> Result<()> {
+        use gpui::{
+            Bounds, ColorPrimaries, ContentMask, CpuFormat, CpuPlanes, PaintSurface, Point,
+            ScaledPixels, TransferFunction, VideoColor, VideoImage, VideoSurface, YCbCrMatrix,
+            YCbCrRange,
+        };
+
+        // Draws one 15x15 frame (odd, so chroma rounds up) over a 16x16 target and returns RGB.
+        let draw = |renderer: &mut D3D11HeadlessRenderer,
+                    format: CpuFormat,
+                    [y, cb, cr]: [u16; 3],
+                    color: VideoColor|
+         -> Result<[u8; 3]> {
+            let sample = |code: u16| match format {
+                CpuFormat::Nv12 => vec![code as u8],
+                CpuFormat::P010 => (code << 6).to_le_bytes().to_vec(),
+            };
+            let planes = CpuPlanes::new(
+                format,
+                device_size(15, 15),
+                sample(y).repeat(15 * 15).into(),
+                [sample(cb), sample(cr)].concat().repeat(8 * 8).into(),
+            )?;
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: Size {
+                    width: ScaledPixels(16.0),
+                    height: ScaledPixels(16.0),
+                },
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                surface: VideoSurface {
+                    image: VideoImage::Cpu(planes),
+                    color,
+                },
+            });
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+            let [blue, green, red, _] = image.pixels()[0];
+            Ok([red, green, blue])
+        };
+        // Encoded with the forward equations, independently of `VideoColor::ycbcr_to_rgb`.
+        let encode =
+            |[r, g, b]: [f64; 3],
+             (kr, kb): (f64, f64),
+             (y_scale, y_offset, c_scale, mid): (f64, f64, f64, f64)| {
+                let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                let cb = (b - y) / (2.0 * (1.0 - kb));
+                let cr = (r - y) / (2.0 * (1.0 - kr));
+                [
+                    y * y_scale + y_offset,
+                    cb * c_scale + mid,
+                    cr * c_scale + mid,
+                ]
+                .map(|code| code.round().max(0.0) as u16)
+            };
+        let check = |actual: [u8; 3], expected: [u8; 3], what: &str| {
+            for (actual_channel, expected_channel) in actual.into_iter().zip(expected) {
+                assert!(
+                    actual_channel.abs_diff(expected_channel) <= 3,
+                    "{what}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        };
+
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        for (matrix, coefficients) in [
+            (YCbCrMatrix::Bt601, (0.299, 0.114)),
+            (YCbCrMatrix::Bt709, (0.2126, 0.0722)),
+            (YCbCrMatrix::Bt2020Ncl, (0.2627, 0.0593)),
+            (YCbCrMatrix::Smpte240m, (0.212, 0.087)),
+        ] {
+            for (range, quantization) in [
+                (YCbCrRange::Full, (255.0, 0.0, 255.0, 128.0)),
+                (YCbCrRange::Limited, (219.0, 16.0, 224.0, 128.0)),
+            ] {
+                for rgb in [
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.75, 0.75, 0.0],
+                ] {
+                    let codes = encode(rgb, coefficients, quantization).map(|code| code.min(255));
+                    let color = VideoColor {
+                        matrix,
+                        range,
+                        ..VideoColor::BT709
+                    };
+                    let actual = draw(&mut renderer, CpuFormat::Nv12, codes, color)?;
+                    check(
+                        actual,
+                        rgb.map(|value| (value * 255.0).round() as u8),
+                        &format!("{matrix:?} {range:?} {rgb:?}"),
+                    );
+                }
+            }
+        }
+
+        // HDR10: P010, BT.2020, PQ, tone mapped for an SDR target. 20 nits is below the knee, so it
+        // shows as (20 / 203) ^ (1 / 2.4); BT.709 red given as BT.2020 light comes back pure.
+        let nits_to_pq = |nits: f64| {
+            let (m1, m2, c1, c2, c3) = (0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875);
+            let y = (nits / 10000.0).powf(m1);
+            ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+        };
+        let grey = ((20.0f64 / 203.0).powf(1.0 / 2.4) * 255.0).round() as u8;
+        let hdr10 = VideoColor {
+            matrix: YCbCrMatrix::Bt2020Ncl,
+            range: YCbCrRange::Limited,
+            primaries: ColorPrimaries::Bt2020,
+            transfer: TransferFunction::Pq,
+        };
+        for (rgb, expected) in [
+            ([nits_to_pq(20.0); 3], [grey; 3]),
+            (
+                [0.6274, 0.0691, 0.0164].map(|share| nits_to_pq(20.0 * share)),
+                [grey, 0, 0],
+            ),
+            ([1.0; 3], [255; 3]),
+        ] {
+            let codes = encode(rgb, (0.2627, 0.0593), (876.0, 64.0, 896.0, 512.0));
+            let actual = draw(&mut renderer, CpuFormat::P010, codes, hdr10)?;
+            check(actual, expected, &format!("PQ {rgb:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
 

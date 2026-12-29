@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, CpuFormat, CpuPlanes, DevicePixels, GpuSpecs, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, SurfaceShaderColor,
+    Underline, VideoImage, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -53,7 +54,9 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_UNORM,
+                    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -113,6 +116,9 @@ pub struct D3D11Renderer {
     width: u32,
     height: u32,
 
+    /// Textures for each video surface of the current scene, by index, kept while the size holds.
+    surface_targets: Vec<Option<SurfaceTarget>>,
+
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
@@ -159,6 +165,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: PipelineState<SurfaceInstance>,
 }
 
 struct DirectXGlobalElements {
@@ -301,6 +308,7 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            surface_targets: Vec::new(),
             skip_draws: false,
         })
     }
@@ -440,6 +448,7 @@ impl D3D11Renderer {
 
         self.resources.take();
         self.direct_composition.take();
+        self.surface_targets.clear();
         self.devices.take();
 
         #[cfg(debug_assertions)]
@@ -560,7 +569,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(scene, range),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -837,6 +846,17 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let instances: Vec<SurfaceInstance> =
+                scene.surfaces.iter().map(SurfaceInstance::new).collect();
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &instances,
+            )?;
+        }
+        self.surface_targets.truncate(scene.surfaces.len());
+
         Ok(())
     }
 
@@ -982,9 +1002,51 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    fn draw_surfaces(&mut self, scene: &Scene, range: Range<usize>) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        if self.surface_targets.len() < scene.surfaces.len() {
+            self.surface_targets
+                .resize_with(scene.surfaces.len(), || None);
+        }
+        for index in range {
+            let planes = match &scene.surfaces[index].surface.image {
+                VideoImage::Cpu(planes) => planes,
+            };
+            let slot = &mut self.surface_targets[index];
+            if slot.as_ref().is_none_or(|target| {
+                target.size != planes.size() || target.format != planes.format()
+            }) {
+                *slot = Some(SurfaceTarget::new(&devices.device, planes)?);
+            }
+            let Some(target) = slot.as_mut() else {
+                continue;
+            };
+            target.upload(&devices.device_context, planes);
+
+            // SAFETY: Slot 2 is `t_cb_cr` in the surface shader; it is unbound again below.
+            unsafe {
+                devices
+                    .device_context
+                    .PSSetShaderResources(2, Some(slice::from_ref(&target.cb_cr_view)));
+            }
+            let result = self.pipelines.surfaces.draw_range_with_texture(
+                &devices.device_context,
+                slice::from_ref(&target.y_view),
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            );
+            // SAFETY: Unbinding a shader resource slot is always valid.
+            unsafe {
+                devices
+                    .device_context
+                    .PSSetShaderResources(2, Some(&[None]));
+            }
+            result?;
         }
         Ok(())
     }
@@ -1155,6 +1217,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            4,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1168,6 +1237,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1302,6 +1372,129 @@ impl<T> StructuredBuffer<T> {
             self.capacity = new_capacity;
         }
         Ok(())
+    }
+}
+
+/// One video surface as the surface shader reads it. Must match `Surface` in shaders.hlsl.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct SurfaceInstance {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
+    /// The columns of `SurfaceShaderColor::ycbcr_to_rgb`.
+    ycbcr_to_rgb: [[f32; 4]; 4],
+    transfer: u32,
+    bt2020_primaries: u32,
+    packed_16_bit: u32,
+    _pad: u32,
+}
+
+impl SurfaceInstance {
+    fn new(surface: &PaintSurface) -> Self {
+        let SurfaceShaderColor {
+            ycbcr_to_rgb,
+            transfer,
+            bt2020_primaries,
+            packed_16_bit,
+            _pad,
+        } = surface.surface.shader_color();
+        Self {
+            bounds: surface.bounds,
+            content_mask: surface.content_mask.bounds,
+            ycbcr_to_rgb,
+            transfer,
+            bt2020_primaries,
+            // P010 is uploaded as native 16-bit textures here, so there is nothing to recombine.
+            packed_16_bit,
+            _pad: 0,
+        }
+    }
+}
+
+/// The Y and CbCr textures of one CPU video frame, rewritten only when a new frame arrives.
+struct SurfaceTarget {
+    format: CpuFormat,
+    size: Size<DevicePixels>,
+    y: ID3D11Texture2D,
+    y_view: Option<ID3D11ShaderResourceView>,
+    cb_cr: ID3D11Texture2D,
+    cb_cr_view: Option<ID3D11ShaderResourceView>,
+    uploaded: Option<CpuPlanes>,
+}
+
+impl SurfaceTarget {
+    fn new(device: &ID3D11Device, planes: &CpuPlanes) -> Result<Self> {
+        let (y_format, cb_cr_format) = match planes.format() {
+            CpuFormat::Nv12 => (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM),
+            CpuFormat::P010 => (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM),
+        };
+        let texture = |size: Size<DevicePixels>, format| -> Result<_> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: u32::try_from(size.width.0).context("video frame width")?,
+                Height: u32::try_from(size.height.0).context("video frame height")?,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            let mut view = None;
+            // SAFETY: The descriptor is valid for the call, and both outputs are writable.
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+                let texture: ID3D11Texture2D =
+                    texture.context("creating a video surface texture")?;
+                device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+                Ok((texture, view))
+            }
+        };
+        let (y, y_view) = texture(planes.size(), y_format)?;
+        let (cb_cr, cb_cr_view) = texture(planes.chroma_size(), cb_cr_format)?;
+        Ok(Self {
+            format: planes.format(),
+            size: planes.size(),
+            y,
+            y_view,
+            cb_cr,
+            cb_cr_view,
+            uploaded: None,
+        })
+    }
+
+    fn upload(&mut self, device_context: &ID3D11DeviceContext, planes: &CpuPlanes) {
+        if self.uploaded.as_ref() == Some(planes) {
+            return;
+        }
+        let sample = planes.format().bytes_per_sample();
+        for (texture, data, row_pitch) in [
+            (&self.y, planes.y(), sample * planes.size().width.0 as usize),
+            (
+                &self.cb_cr,
+                planes.cb_cr(),
+                2 * sample * planes.chroma_size().width.0 as usize,
+            ),
+        ] {
+            // SAFETY: `CpuPlanes::new` checked that `data` holds exactly `row_pitch` bytes for each row
+            // of this texture, and the texture was created at the planes' size and format.
+            unsafe {
+                device_context.UpdateSubresource(
+                    texture,
+                    0,
+                    None,
+                    data.as_ptr().cast(),
+                    row_pitch as u32,
+                    0,
+                );
+            }
+        }
+        self.uploaded = Some(planes.clone());
     }
 }
 
@@ -1932,6 +2125,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1976,6 +2170,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::Surface, ShaderStage::Vertex) => compiled_shader!("surface_vs"),
+            (ShaderModule::Surface, ShaderStage::Fragment) => compiled_shader!("surface_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(
