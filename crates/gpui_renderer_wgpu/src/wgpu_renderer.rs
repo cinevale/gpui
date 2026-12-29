@@ -2,8 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, CpuPlanes, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, VideoImage, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -98,6 +99,7 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+    ycbcr_to_rgb: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -131,7 +133,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
@@ -201,9 +202,21 @@ struct WgpuResources {
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
+    /// Per video surface of the current scene, by index: textures reused while the size holds.
+    surface_targets: Vec<Option<SurfaceTarget>>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+}
+
+/// Textures and uniforms for one CPU video frame, rewritten only when a new frame arrives.
+struct SurfaceTarget {
+    size: Size<DevicePixels>,
+    y: wgpu::Texture,
+    cb_cr: wgpu::Texture,
+    params: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    uploaded: Option<CpuPlanes>,
 }
 
 struct CachedTextureBindGroup {
@@ -1377,6 +1390,7 @@ impl WgpuRendererCore {
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
+                surface_targets: Vec::new(),
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
@@ -1506,6 +1520,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        self.prepare_surfaces(scene);
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1650,9 +1665,14 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        let resources = self.resources();
+                        pass.set_pipeline(&resources.pipelines.surfaces);
+                        for target in resources.surface_targets[range].iter().flatten() {
+                            pass.set_bind_group(1, &target.bind_group, &[]);
+                            pass.draw(0..4, 0..1);
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1811,6 +1831,138 @@ impl WgpuRendererCore {
                     bind_group,
                 },
             );
+        }
+    }
+
+    /// Uploads new CPU video frames into each surface's textures and writes its uniforms.
+    fn prepare_surfaces(&mut self, scene: &Scene) {
+        let resources = self.resources_mut();
+        resources.surface_targets.truncate(scene.surfaces.len());
+        resources
+            .surface_targets
+            .resize_with(scene.surfaces.len(), || None);
+        for (surface, slot) in scene.surfaces.iter().zip(&mut resources.surface_targets) {
+            let planes = match &surface.surface.image {
+                VideoImage::Cpu(planes) => planes,
+                // CoreVideo buffers are drawn by the Metal renderer, which macOS always uses.
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                VideoImage::PixelBuffer(_) => {
+                    *slot = None;
+                    continue;
+                }
+            };
+            if slot
+                .as_ref()
+                .is_none_or(|target| target.size != planes.size())
+            {
+                *slot = Some(Self::create_surface_target(
+                    &resources.device,
+                    &resources.bind_group_layouts.surfaces,
+                    &resources.atlas_sampler,
+                    planes,
+                ));
+            }
+            let Some(target) = slot else { continue };
+            if target.uploaded.as_ref() != Some(planes) {
+                let chroma = planes.chroma_size();
+                for (texture, data, bytes_per_pixel, size) in [
+                    (&target.y, planes.y(), 1, planes.size()),
+                    (&target.cb_cr, planes.cb_cr(), 2, chroma),
+                ] {
+                    resources.queue.write_texture(
+                        texture.as_image_copy(),
+                        data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(size.width.0 as u32 * bytes_per_pixel),
+                            rows_per_image: None,
+                        },
+                        wgpu::Extent3d {
+                            width: size.width.0 as u32,
+                            height: size.height.0 as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                target.uploaded = Some(planes.clone());
+            }
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+                ycbcr_to_rgb: surface.surface.color.ycbcr_to_rgb(),
+            };
+            resources
+                .queue
+                .write_buffer(&target.params, 0, bytemuck::bytes_of(&params));
+        }
+    }
+
+    fn create_surface_target(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        planes: &CpuPlanes,
+    ) -> SurfaceTarget {
+        let texture = |label, size: Size<DevicePixels>, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.width.0 as u32,
+                    height: size.height.0 as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let y = texture("surface_y", planes.size(), wgpu::TextureFormat::R8Unorm);
+        let cb_cr = texture(
+            "surface_cb_cr",
+            planes.chroma_size(),
+            wgpu::TextureFormat::Rg8Unorm,
+        );
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface_params"),
+            size: std::mem::size_of::<SurfaceParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let y_view = y.create_view(&Default::default());
+        let cb_cr_view = cb_cr.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("surface_bind_group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&cb_cr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        SurfaceTarget {
+            size: planes.size(),
+            y,
+            cb_cr,
+            params,
+            bind_group,
+            uploaded: None,
         }
     }
 
@@ -3089,6 +3241,126 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        Ok(())
+    }
+
+    // Like the other headless tests, this needs a Vulkan or GL adapter, which macOS lacks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_cpu_video_frames() -> anyhow::Result<()> {
+        use gpui::{
+            CpuPlanes, DevicePixels, PaintSurface, PlatformHeadlessRenderer, Scene, VideoColor,
+            VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
+        };
+
+        // Encoded with the forward equations, independently of `VideoColor::ycbcr_to_rgb`.
+        let frame = |[r, g, b]: [f64; 3], matrix, (kr, kb): (f64, f64), range| {
+            let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+            let cb = (b - y) / (2.0 * (1.0 - kb));
+            let cr = (r - y) / (2.0 * (1.0 - kr));
+            let (y_scale, y_offset, c_scale) = match range {
+                YCbCrRange::Limited => (219.0, 16.0, 224.0),
+                YCbCrRange::Full => (255.0, 0.0, 255.0),
+            };
+            let [y, cb, cr] = [
+                y * y_scale + y_offset,
+                cb * c_scale + 128.0,
+                cr * c_scale + 128.0,
+            ]
+            .map(|value| value.round().clamp(0.0, 255.0) as u8);
+            // An odd size, so the chroma plane rounds up.
+            let planes = CpuPlanes::new(
+                Size {
+                    width: DevicePixels(15),
+                    height: DevicePixels(15),
+                },
+                vec![y; 15 * 15].into(),
+                [cb, cr].repeat(8 * 8).into(),
+            )?;
+            anyhow::Ok(VideoSurface {
+                image: VideoImage::Cpu(planes),
+                color: VideoColor { matrix, range },
+            })
+        };
+        let scene_of = |surface: VideoSurface| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: Size {
+                    width: ScaledPixels(16.0),
+                    height: ScaledPixels(16.0),
+                },
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                surface,
+            });
+            scene.finish();
+            scene
+        };
+        let target = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for (matrix, coefficients) in [
+            (YCbCrMatrix::Bt601, (0.299, 0.114)),
+            (YCbCrMatrix::Bt709, (0.2126, 0.0722)),
+            (YCbCrMatrix::Bt2020Ncl, (0.2627, 0.0593)),
+            (YCbCrMatrix::Smpte240m, (0.212, 0.087)),
+        ] {
+            for range in [YCbCrRange::Full, YCbCrRange::Limited] {
+                for rgb in [
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.75, 0.75, 0.0],
+                ] {
+                    let scene = scene_of(frame(rgb, matrix, coefficients, range)?);
+                    let image = renderer.render_scene_to_image(&scene, target)?;
+                    let [blue, green, red, alpha] = image.pixels()[0];
+                    let expected = rgb.map(|value| (value * 255.0).round() as u8);
+                    for (actual, expected) in [red, green, blue].into_iter().zip(expected) {
+                        assert!(
+                            actual.abs_diff(expected) <= 3,
+                            "{matrix:?} {range:?} {rgb:?}: got {:?}",
+                            [red, green, blue]
+                        );
+                    }
+                    assert_eq!(alpha, 255);
+                }
+            }
+        }
+
+        // A new frame of the same size reuses the textures, and a redraw doesn't upload again.
+        let textures = |renderer: &WgpuHeadlessRenderer| {
+            let target = renderer.core.resources().surface_targets[0]
+                .as_ref()
+                .expect("the surface has a target");
+            (target.y.clone(), target.uploaded.clone())
+        };
+        let first = textures(&renderer);
+        let next = frame(
+            [0.5; 3],
+            YCbCrMatrix::Bt709,
+            (0.2126, 0.0722),
+            YCbCrRange::Full,
+        )?;
+        let scene = scene_of(next.clone());
+        renderer.render_scene(&scene, target)?;
+        let second = textures(&renderer);
+        assert_eq!(second.0, first.0);
+        let VideoImage::Cpu(next_planes) = &next.image else {
+            unreachable!()
+        };
+        assert_eq!(second.1.as_ref(), Some(next_planes));
+        renderer.render_scene(&scene, target)?;
+        assert_eq!(textures(&renderer), second);
         Ok(())
     }
 
