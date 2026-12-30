@@ -13,7 +13,7 @@ use ash::vk;
 use gpui::{CpuFormat, DevicePixels, DmaBufImage, DmaBufPlane, Size};
 use gpui_util::collections::FxHashMap;
 use std::os::fd::{AsRawFd as _, BorrowedFd, IntoRawFd as _};
-use wgpu::hal::{self, CommandEncoder as _, api::Vulkan};
+use wgpu::hal::{self, api::Vulkan};
 
 /// Both planes of a frame, imported as the textures a CPU frame of its format is uploaded to.
 pub(crate) struct ImportedFrame {
@@ -105,19 +105,28 @@ impl DmaBufImporter {
             let cb_cr = plane(cb_cr_plane, image.chroma_size(), cb_cr_format)
                 .context("importing the CbCr plane")?;
             let family = hal_device.queue_family_index();
+            let raw_device = hal_device.raw_device().clone();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dmabuf_acquire"),
             });
             // SAFETY: Both images are valid and not yet known to wgpu, so the barrier is the
-            // only use recorded for them before the submission below.
+            // only use recorded for them before the submission below, into the encoder's
+            // active command buffer on this device.
             unsafe {
                 encoder.as_hal_mut::<Vulkan, _, _>(|encoder| {
                     let encoder =
                         encoder.ok_or_else(|| anyhow!("the GPU device isn't using Vulkan"))?;
-                    encoder.transition_textures(
-                        [&y, &cb_cr]
-                            .into_iter()
-                            .map(|(texture, _)| acquire_barrier(texture, family)),
+                    // The handles are only read; the textures outlive the recorded barrier.
+                    let barriers = [&y, &cb_cr]
+                        .map(|(texture, _)| acquire_barrier(texture.raw_handle(), family));
+                    raw_device.cmd_pipeline_barrier(
+                        encoder.raw_handle(),
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &barriers,
                     );
                     anyhow::Ok(())
                 })
@@ -137,10 +146,16 @@ impl DmaBufImporter {
                 )
             }
         };
-        Ok(ImportedFrame {
+        let frame = ImportedFrame {
             y: wrap(y),
             cb_cr: wrap(cb_cr),
-        })
+        };
+        // The acquire above uses the images outside wgpu's tracking, so nothing else keeps them
+        // for it: if this frame then fails before its own submission, the next frame would free
+        // images the pending barrier still uses. Hold them until that submission has finished.
+        let keep = (frame.y.clone(), frame.cb_cr.clone());
+        queue.on_submitted_work_done(move || drop(keep));
+        Ok(frame)
     }
 
     /// Imports one plane of `image`. The texture holds a clone of `image` until wgpu has
@@ -317,25 +332,27 @@ fn mesa_version(info: &std::ffi::CStr) -> Option<(u32, u32)> {
     Some((numbers.next()?.parse().ok()?, numbers.next()?.parse().ok()?))
 }
 
-/// The barrier that hands a newly imported image from its producer to wgpu's queue.
-fn acquire_barrier(
-    texture: &hal::vulkan::Texture,
-    family: u32,
-) -> hal::TextureBarrier<'_, hal::vulkan::Texture> {
-    hal::TextureBarrier {
-        texture,
-        range: wgpu::ImageSubresourceRange::default(),
-        usage: hal::StateTransition {
-            from: wgpu::TextureUses::UNINITIALIZED,
-            to: wgpu::TextureUses::RESOURCE,
-        },
+/// The barrier that hands a newly imported image from its producer to wgpu's queue, keeping
+/// what the producer wrote. It's recorded with ash because wgpu-hal can only start a
+/// transition from `UNDEFINED` (its `UNINITIALIZED`), which lets the driver discard the
+/// contents; an acquire from an external producer starts from `GENERAL`.
+fn acquire_barrier(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier<'static> {
+    vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         // `VK_QUEUE_FAMILY_FOREIGN_EXT` would need `VK_EXT_queue_family_foreign`, which wgpu
         // doesn't enable; `EXTERNAL` is the family core Vulkan offers for external memory.
-        queue_family_ownership_transfer: Some(hal::QueueFamilyOwnershipTransfer {
-            src: hal::QueueFamily::External,
-            dst: hal::QueueFamily::Explicit(family),
-        }),
-    }
+        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .dst_queue_family_index(family)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
+        )
 }
 
 /// Whether the GPU can import and linearly sample a one-plane image of `format` laid out with
