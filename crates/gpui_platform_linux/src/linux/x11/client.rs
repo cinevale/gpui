@@ -2218,6 +2218,10 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     }
 
     let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
+    // Below 1 mHz (a zero divisor next) or above 1 GHz (a zero interval): not a real mode.
+    if millihertz == 0 || millihertz > 1_000_000_000 {
+        return Duration::from_millis(16);
+    }
     let micros = 1_000_000_000 / millihertz;
     log::info!("Refreshing every {}ms", micros / 1_000);
     Duration::from_micros(micros)
@@ -3339,5 +3343,30 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    /// Modes whose rate rounds to zero or past 1 GHz get the 16 ms fallback: one divided by zero, the other gave a
+    /// zero refresh interval.
+    #[test]
+    fn mode_refresh_rate_falls_back_for_impossible_rates() {
+        let mode = |dot_clock, htotal, vtotal| randr::ModeInfo {
+            dot_clock,
+            htotal,
+            vtotal,
+            ..Default::default()
+        };
+        assert_eq!(
+            mode_refresh_rate(&mode(1, 100, 100)),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            mode_refresh_rate(&mode(u32::MAX, 1, 1)),
+            Duration::from_millis(16)
+        );
+        // A real mode: 1920x1080 at 60 Hz (148.5 MHz, 2200 x 1125).
+        assert_eq!(
+            mode_refresh_rate(&mode(148_500_000, 2200, 1125)),
+            Duration::from_micros(16_666)
+        );
     }
 }

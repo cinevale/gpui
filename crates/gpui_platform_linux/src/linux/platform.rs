@@ -1319,11 +1319,17 @@ pub(super) fn next_refresh_tick(
     refresh_interval: Duration,
     now: Instant,
 ) -> Instant {
-    let mut next = tick + refresh_interval;
-    while next <= now {
-        next += refresh_interval;
+    let interval = refresh_interval.as_nanos();
+    if interval == 0 {
+        // No cadence to follow: the next frame is due now.
+        return now;
     }
-    next
+    // Missed refreshes counted in one step: a stale tick or a long stall mustn't cost a loop per refresh.
+    let missed = now.saturating_duration_since(tick).as_nanos() / interval;
+    u64::try_from((missed + 1) * interval)
+        .ok()
+        .and_then(|nanos| tick.checked_add(Duration::from_nanos(nanos)))
+        .unwrap_or(now)
 }
 
 /// Creates an XKB context for keymaps supplied by Wayland or X11.
@@ -1836,6 +1842,33 @@ mod tests {
             next_refresh_tick(tick, interval, tick + interval),
             tick + interval * 2
         );
+        // A tick in the future: the one after it.
+        assert_eq!(
+            next_refresh_tick(tick + interval, interval, tick),
+            tick + interval * 2
+        );
+    }
+
+    /// A zero interval (no known refresh rate) and a tick far in the past are answered at once; both used to loop,
+    /// the first forever, on the UI thread.
+    #[test]
+    fn next_refresh_tick_returns_at_once_for_a_zero_interval_or_a_stale_tick() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let now = Instant::now();
+            let stale = now.checked_sub(Duration::from_secs(600)).unwrap_or(now);
+            let answers = (
+                next_refresh_tick(stale, Duration::ZERO, now) == now,
+                next_refresh_tick(stale, Duration::from_nanos(1), now)
+                    == now + Duration::from_nanos(1),
+            );
+            send.send(answers).ok();
+        });
+        // A bound on a wait for an answer that should be immediate, not a sleep.
+        let answers = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("next_refresh_tick didn't return within 10 s");
+        assert_eq!(answers, (true, true));
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
