@@ -3080,7 +3080,7 @@ impl WgpuHeadlessRenderer {
     }
 
     /// A renderer on a device of its own, which a test can lose without affecting others.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_own_device() -> anyhow::Result<Self> {
         Self::with_context(WgpuContext::create_headless()?)
     }
@@ -3215,17 +3215,17 @@ impl WgpuHeadlessRenderer {
         logged.iter().map(|(_, _, reason)| reason.clone()).collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn device(&self) -> &wgpu::Device {
         &self.context.device
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn queue(&self) -> &wgpu::Queue {
         &self.context.queue
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.core.adapter_info
     }
