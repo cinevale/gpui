@@ -209,20 +209,37 @@ struct WgpuResources {
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     /// Per video surface of the current scene, by index: textures reused while the size holds.
     surface_targets: Vec<Option<SurfaceTarget>>,
+    /// `None` when the device can't import dmabufs, and their fallbacks are drawn instead.
+    #[cfg(target_os = "linux")]
+    dmabuf_importer: Option<crate::dmabuf::DmaBufImporter>,
+    /// The dmabuf import failures already logged, so each is logged once.
+    #[cfg(target_os = "linux")]
+    dmabuf_failures_logged: gpui_util::collections::FxHashSet<(CpuFormat, u64, String)>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
 }
 
-/// Textures and uniforms for one CPU video frame, rewritten only when a new frame arrives.
+/// Textures and uniforms for one video surface, rewritten only when a new frame arrives.
 struct SurfaceTarget {
-    format: CpuFormat,
-    size: Size<DevicePixels>,
-    y: wgpu::Texture,
-    cb_cr: wgpu::Texture,
     params: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    uploaded: Option<CpuPlanes>,
+    textures: SurfaceTextures,
+}
+
+enum SurfaceTextures {
+    /// Textures that CPU frames of this format and size are uploaded to.
+    Uploaded {
+        format: CpuFormat,
+        size: Size<DevicePixels>,
+        y: wgpu::Texture,
+        cb_cr: wgpu::Texture,
+        uploaded: Option<CpuPlanes>,
+    },
+    /// A dmabuf frame's planes, imported without a copy, which the bind group holds. The
+    /// textures keep their own clone of `image` until the GPU is done with them.
+    #[cfg(target_os = "linux")]
+    Imported { image: gpui::DmaBufImage },
 }
 
 struct CachedTextureBindGroup {
@@ -1149,6 +1166,10 @@ impl WgpuRenderer {
             device_name: adapter_info.name.clone(),
             driver_name: adapter_info.driver.clone(),
             driver_info: adapter_info.driver_info.clone(),
+            #[cfg(target_os = "linux")]
+            supports_dmabuf_video: self.core()?.resources.dmabuf_importer.is_some(),
+            #[cfg(not(target_os = "linux"))]
+            supports_dmabuf_video: false,
         })
     }
 
@@ -1397,6 +1418,10 @@ impl WgpuRendererCore {
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
                 surface_targets: Vec::new(),
+                #[cfg(target_os = "linux")]
+                dmabuf_importer: crate::dmabuf::DmaBufImporter::new(&context.device),
+                #[cfg(target_os = "linux")]
+                dmabuf_failures_logged: Default::default(),
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
@@ -1840,7 +1865,8 @@ impl WgpuRendererCore {
         }
     }
 
-    /// Uploads new CPU video frames into each surface's textures and writes its uniforms.
+    /// Uploads new CPU video frames into each surface's textures, imports new dmabuf frames, and
+    /// writes each surface's uniforms.
     fn prepare_surfaces(&mut self, scene: &Scene) {
         let resources = self.resources_mut();
         resources.surface_targets.truncate(scene.surfaces.len());
@@ -1856,10 +1882,79 @@ impl WgpuRendererCore {
                     *slot = None;
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                VideoImage::DmaBuf(image) => {
+                    let current = matches!(
+                        slot,
+                        Some(SurfaceTarget {
+                            textures: SurfaceTextures::Imported { image: current },
+                            ..
+                        }) if current == image
+                    );
+                    let imported = match &mut resources.dmabuf_importer {
+                        _ if current => Ok(None),
+                        Some(importer) => importer
+                            .import(&resources.device, &resources.queue, image)
+                            .map(Some),
+                        None => Err(anyhow::anyhow!(
+                            "the renderer isn't on a hardware Vulkan GPU with dmabuf import"
+                        )),
+                    };
+                    match imported {
+                        Ok(frame) => {
+                            if let Some(frame) = frame {
+                                let params = slot.take().map(|target| target.params);
+                                *slot = Some(Self::create_imported_target(
+                                    &resources.device,
+                                    &resources.bind_group_layouts.surfaces,
+                                    &resources.atlas_sampler,
+                                    params,
+                                    image.clone(),
+                                    frame,
+                                ));
+                            }
+                            // Imported like uploaded frames: P010 as (low, high) byte pairs.
+                            let packed_16_bit = image.format() == CpuFormat::P010;
+                            Self::write_surface_params(
+                                &resources.queue,
+                                surface,
+                                slot,
+                                packed_16_bit,
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            let key = (image.format(), image.modifier(), format!("{error:#}"));
+                            if !resources.dmabuf_failures_logged.contains(&key) {
+                                let (format, modifier, reason) = &key;
+                                let drawing = match image.fallback() {
+                                    Some(_) => "drawing their CPU fallback",
+                                    None => "and they have no CPU fallback to draw",
+                                };
+                                warn!(
+                                    "Can't import {format:?} dmabuf video frames with modifier \
+                                     {modifier:#018x}, {drawing}: {reason}"
+                                );
+                                resources.dmabuf_failures_logged.insert(key);
+                            }
+                            match image.fallback() {
+                                Some(planes) => planes,
+                                None => {
+                                    *slot = None;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             };
-            if slot.as_ref().is_none_or(|target| {
-                target.size != planes.size() || target.format != planes.format()
-            }) {
+            if !matches!(
+                slot,
+                Some(SurfaceTarget {
+                    textures: SurfaceTextures::Uploaded { format, size, .. },
+                    ..
+                }) if *size == planes.size() && *format == planes.format()
+            ) {
                 *slot = Some(Self::create_surface_target(
                     &resources.device,
                     &resources.bind_group_layouts.surfaces,
@@ -1867,13 +1962,26 @@ impl WgpuRendererCore {
                     planes,
                 ));
             }
-            let Some(target) = slot else { continue };
-            if target.uploaded.as_ref() != Some(planes) {
+            let Some(SurfaceTarget {
+                textures:
+                    SurfaceTextures::Uploaded {
+                        y,
+                        cb_cr,
+                        uploaded,
+                        format: _,
+                        size: _,
+                    },
+                ..
+            }) = slot
+            else {
+                continue;
+            };
+            if uploaded.as_ref() != Some(planes) {
                 let chroma = planes.chroma_size();
                 let sample = planes.format().bytes_per_sample() as u32;
                 for (texture, data, bytes_per_pixel, size) in [
-                    (&target.y, planes.y(), sample, planes.size()),
-                    (&target.cb_cr, planes.cb_cr(), 2 * sample, chroma),
+                    (&*y, planes.y(), sample, planes.size()),
+                    (&*cb_cr, planes.cb_cr(), 2 * sample, chroma),
                 ] {
                     resources.queue.write_texture(
                         texture.as_image_copy(),
@@ -1890,30 +1998,39 @@ impl WgpuRendererCore {
                         },
                     );
                 }
-                target.uploaded = Some(planes.clone());
+                *uploaded = Some(planes.clone());
             }
-            let gpui::SurfaceShaderColor {
-                ycbcr_to_rgb,
-                transfer,
-                bt2020_primaries,
-                packed_16_bit: _,
-                _pad,
-            } = surface.surface.shader_color();
-            let params = SurfaceParams {
-                bounds: surface.bounds.into(),
-                content_mask: surface.content_mask.bounds.into(),
-                ycbcr_to_rgb,
-                transfer,
-                bt2020_primaries,
-                // 16-bit normalized textures aren't available everywhere (WebGPU), so P010 is
-                // uploaded as 8-bit (low, high) pairs that the shader recombines.
-                packed_16_bit: (planes.format() == CpuFormat::P010) as u32,
-                _pad: 0,
-            };
-            resources
-                .queue
-                .write_buffer(&target.params, 0, bytemuck::bytes_of(&params));
+            // 16-bit normalized textures aren't available everywhere (WebGPU), so P010 is
+            // uploaded as 8-bit (low, high) pairs that the shader recombines.
+            let packed_16_bit = planes.format() == CpuFormat::P010;
+            Self::write_surface_params(&resources.queue, surface, slot, packed_16_bit);
         }
+    }
+
+    fn write_surface_params(
+        queue: &wgpu::Queue,
+        surface: &gpui::PaintSurface,
+        slot: &Option<SurfaceTarget>,
+        packed_16_bit: bool,
+    ) {
+        let Some(target) = slot else { return };
+        let gpui::SurfaceShaderColor {
+            ycbcr_to_rgb,
+            transfer,
+            bt2020_primaries,
+            packed_16_bit: _,
+            _pad,
+        } = surface.surface.shader_color();
+        let params = SurfaceParams {
+            bounds: surface.bounds.into(),
+            content_mask: surface.content_mask.bounds.into(),
+            ycbcr_to_rgb,
+            transfer,
+            bt2020_primaries,
+            packed_16_bit: packed_16_bit as u32,
+            _pad: 0,
+        };
+        queue.write_buffer(&target.params, 0, bytemuck::bytes_of(&params));
     }
 
     fn create_surface_target(
@@ -1948,15 +2065,67 @@ impl WgpuRendererCore {
         };
         let y = texture("surface_y", planes.size(), y_format);
         let cb_cr = texture("surface_cb_cr", planes.chroma_size(), cb_cr_format);
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
+        let params = Self::create_surface_params(device);
+        let bind_group =
+            Self::create_surface_bind_group(device, layout, sampler, &params, &y, &cb_cr);
+        SurfaceTarget {
+            params,
+            bind_group,
+            textures: SurfaceTextures::Uploaded {
+                format: planes.format(),
+                size: planes.size(),
+                y,
+                cb_cr,
+                uploaded: None,
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_imported_target(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        params: Option<wgpu::Buffer>,
+        image: gpui::DmaBufImage,
+        frame: crate::dmabuf::ImportedFrame,
+    ) -> SurfaceTarget {
+        let params = params.unwrap_or_else(|| Self::create_surface_params(device));
+        let bind_group = Self::create_surface_bind_group(
+            device,
+            layout,
+            sampler,
+            &params,
+            &frame.y,
+            &frame.cb_cr,
+        );
+        SurfaceTarget {
+            params,
+            bind_group,
+            textures: SurfaceTextures::Imported { image },
+        }
+    }
+
+    fn create_surface_params(device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("surface_params"),
             size: std::mem::size_of::<SurfaceParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        })
+    }
+
+    fn create_surface_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        params: &wgpu::Buffer,
+        y: &wgpu::Texture,
+        cb_cr: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
         let y_view = y.create_view(&Default::default());
         let cb_cr_view = cb_cr.create_view(&Default::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface_bind_group"),
             layout,
             entries: &[
@@ -1977,16 +2146,7 @@ impl WgpuRendererCore {
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
-        });
-        SurfaceTarget {
-            format: planes.format(),
-            size: planes.size(),
-            y,
-            cb_cr,
-            params,
-            bind_group,
-            uploaded: None,
-        }
+        })
     }
 
     fn draw_instances(
@@ -2916,7 +3076,18 @@ impl QueryPool {
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
-        let (context, target_format) = WgpuContext::new_headless()?;
+        Self::with_context(WgpuContext::new_headless()?)
+    }
+
+    /// A renderer on a device of its own, which a test can lose without affecting others.
+    #[cfg(test)]
+    pub(crate) fn with_own_device() -> anyhow::Result<Self> {
+        Self::with_context(WgpuContext::create_headless()?)
+    }
+
+    fn with_context(
+        (context, target_format): (WgpuContext, wgpu::TextureFormat),
+    ) -> anyhow::Result<Self> {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -3019,6 +3190,44 @@ impl WgpuHeadlessRenderer {
         }
         result?;
         Ok(())
+    }
+
+    /// Whether surface `index` of the last scene was drawn from an imported dmabuf.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn surface_is_imported(&self, index: usize) -> bool {
+        matches!(
+            self.core.resources().surface_targets.get(index),
+            Some(Some(SurfaceTarget {
+                textures: SurfaceTextures::Imported { .. },
+                ..
+            }))
+        )
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn supports_dmabuf(&self) -> bool {
+        self.core.resources().dmabuf_importer.is_some()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn dmabuf_failures_logged(&self) -> Vec<String> {
+        let logged = &self.core.resources().dmabuf_failures_logged;
+        logged.iter().map(|(_, _, reason)| reason.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.context.device
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.context.queue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.core.adapter_info
     }
 
     fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
@@ -3368,10 +3577,14 @@ mod tests {
 
         // A new frame of the same size reuses the textures, and a redraw doesn't upload again.
         let textures = |renderer: &WgpuHeadlessRenderer| {
-            let target = renderer.core.resources().surface_targets[0]
-                .as_ref()
-                .expect("the surface has a target");
-            (target.y.clone(), target.uploaded.clone())
+            let Some(SurfaceTarget {
+                textures: SurfaceTextures::Uploaded { y, uploaded, .. },
+                ..
+            }) = &renderer.core.resources().surface_targets[0]
+            else {
+                panic!("the surface has no CPU target");
+            };
+            (y.clone(), uploaded.clone())
         };
         let first = textures(&renderer);
         let next = frame(
