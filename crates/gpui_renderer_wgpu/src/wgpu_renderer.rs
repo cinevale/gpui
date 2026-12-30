@@ -627,6 +627,20 @@ impl WgpuRenderer {
 }
 
 impl WgpuRendererCore {
+    fn gpu_specs(&self) -> GpuSpecs {
+        let adapter_info = &self.adapter_info;
+        GpuSpecs {
+            is_software_emulated: adapter_info.device_type == wgpu::DeviceType::Cpu,
+            device_name: adapter_info.name.clone(),
+            driver_name: adapter_info.driver.clone(),
+            driver_info: adapter_info.driver_info.clone(),
+            #[cfg(target_os = "linux")]
+            supports_dmabuf_video: self.resources.supports_dmabuf_video(),
+            #[cfg(not(target_os = "linux"))]
+            supports_dmabuf_video: false,
+        }
+    }
+
     fn create_bind_group_layouts(
         device: &wgpu::Device,
         uses_texture_instance_data: bool,
@@ -1174,17 +1188,7 @@ impl WgpuRenderer {
     /// Returns `None` once GPU resources have been released by `destroy` or a pending
     /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
-        let adapter_info = &self.core()?.adapter_info;
-        Some(GpuSpecs {
-            is_software_emulated: adapter_info.device_type == wgpu::DeviceType::Cpu,
-            device_name: adapter_info.name.clone(),
-            driver_name: adapter_info.driver.clone(),
-            driver_info: adapter_info.driver_info.clone(),
-            #[cfg(target_os = "linux")]
-            supports_dmabuf_video: self.core()?.resources.supports_dmabuf_video(),
-            #[cfg(not(target_os = "linux"))]
-            supports_dmabuf_video: false,
-        })
+        Some(self.core()?.gpu_specs())
     }
 
     pub fn max_texture_size(&self) -> u32 {
@@ -3096,6 +3100,12 @@ impl WgpuHeadlessRenderer {
         Self::with_context(WgpuContext::new_headless()?)
     }
 
+    /// The GPU and what it draws without a copy, as a window's renderer reports it (`Window::gpu_specs`): lets
+    /// offscreen tests check, for example, that a refused dmabuf import turns `supports_dmabuf_video` off.
+    pub fn gpu_specs(&self) -> GpuSpecs {
+        self.core.gpu_specs()
+    }
+
     /// A renderer on a device of its own, which a test can lose without affecting others.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_own_device() -> anyhow::Result<Self> {
@@ -3223,7 +3233,8 @@ impl WgpuHeadlessRenderer {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn supports_dmabuf(&self) -> bool {
-        self.core.resources().supports_dmabuf_video()
+        // Through the public specs, so the dmabuf tests cover what players read.
+        self.gpu_specs().supports_dmabuf_video
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -3362,6 +3373,15 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The headless renderer reports its GPU like a window's renderer (wgpu finds no headless adapter on macOS).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_headless_renderer_reports_its_gpu() -> anyhow::Result<()> {
+        let specs = WgpuHeadlessRenderer::new()?.gpu_specs();
+        assert!(!specs.device_name.is_empty(), "no device name: {specs:?}");
+        Ok(())
+    }
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
