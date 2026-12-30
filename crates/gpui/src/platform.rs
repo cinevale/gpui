@@ -1172,6 +1172,11 @@ pub struct RequestFrameOptions {
     pub signal_at: Option<Instant>,
     /// Distinguishes native callbacks from local scheduling requests.
     pub signal_source: FrameRequestSource,
+    /// When the platform expects a frame drawn for this request to reach the display.
+    ///
+    /// `None` means the platform can't say: no display timing on this backend, or a request
+    /// that isn't paced by the display. See [`crate::Window::next_frame_target`].
+    pub present_target: Option<Instant>,
 }
 
 /// Preserves the first platform frame request time across coalesced notifications.

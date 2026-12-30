@@ -1263,6 +1263,7 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    next_frame_target: Rc<Cell<Option<Instant>>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -1728,6 +1729,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let next_frame_target = Rc::new(Cell::new(None::<Instant>));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
@@ -1895,6 +1897,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let next_frame_target = next_frame_target.clone();
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
@@ -2043,6 +2046,7 @@ impl Window {
                     return;
                 }
 
+                next_frame_target.set(request_frame_options.present_target);
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
                     handle
@@ -2433,6 +2437,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            next_frame_target,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -2926,6 +2931,20 @@ impl Window {
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
         self.invalidator.wake_platform();
+    }
+
+    /// When the platform expects the frame being drawn to reach the display.
+    ///
+    /// Set from the platform's frame request before `on_next_frame` callbacks, prepaint and
+    /// paint run, so a video element can pick the media frame due at that time rather than now.
+    /// Between frames it keeps the last frame's target.
+    ///
+    /// X11 reports the refresh timer's next tick, which isn't synced to vblank. Wayland reports
+    /// the next output refresh after the last frame callback. Returns `None` where the platform
+    /// can't say: macOS, Windows, iOS, the web and headless for now, X11 Expose redraws, and
+    /// Wayland before the first frame callback or on outputs without a refresh rate.
+    pub fn next_frame_target(&self) -> Option<Instant> {
+        self.next_frame_target.get()
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -8943,6 +8962,39 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!cx.windows().contains(&window.into()));
+    }
+
+    #[gpui::test]
+    fn test_next_frame_target_is_set_before_paint(cx: &mut TestAppContext) {
+        struct RecordTarget(Rc<Cell<Option<Option<gpui_scheduler::Instant>>>>);
+        impl Render for RecordTarget {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(Some(window.next_frame_target()));
+                Empty
+            }
+        }
+
+        let seen = Rc::new(Cell::new(None));
+        let window = cx.add_window(|_, _| RecordTarget(seen.clone()));
+        let platform_window = cx.platform().expect_window(window.into());
+        let target = cx.executor().now() + Duration::from_millis(16);
+        for (present_target, what) in [(Some(target), "a target"), (None, "no target")] {
+            seen.set(None);
+            window
+                .update(cx, |_, window, _| window.refresh())
+                .expect("window exists");
+            // Presentation bypasses the frame-rate throttle between the two requests.
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                present_target,
+                ..Default::default()
+            });
+            assert_eq!(
+                seen.take(),
+                Some(present_target),
+                "render after a frame request with {what}"
+            );
+        }
     }
 
     #[cfg(feature = "profiler")]

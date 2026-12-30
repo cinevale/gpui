@@ -34,6 +34,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+    next_refresh_tick,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -138,6 +139,8 @@ pub(super) struct WaylandWindowState {
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
+    /// When the last frame callback arrived: the compositor repaints on that cadence.
+    last_frame_done: Option<Instant>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
@@ -696,6 +699,7 @@ impl WaylandWindowState {
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
+            last_frame_done: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -969,6 +973,17 @@ impl WaylandWindowStatePtr {
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
         let require_presentation = state.presentation.requires_presentation();
+        // What we commit now shows at the compositor's next repaint, on the cadence of its last
+        // frame callback. shortcut: estimated from the output's mode, not measured; use
+        // wp_presentation feedback if a compositor's repaint phase makes this miss by a frame.
+        let refresh_interval = state
+            .display
+            .clone()
+            .or_else(|| state.client.sole_output())
+            .and_then(|(_, output)| output.refresh_interval);
+        let present_target = refresh_interval
+            .zip(state.last_frame_done)
+            .map(|(interval, done)| next_refresh_tick(done, interval, Instant::now()));
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();
@@ -982,6 +997,7 @@ impl WaylandWindowStatePtr {
             require_presentation,
             signal_at,
             signal_source,
+            present_target,
         });
         self.update_ime_enabled();
         drop(callbacks);
@@ -1036,7 +1052,10 @@ impl WaylandWindowStatePtr {
     pub(crate) fn frame_callback_fired(&self, signal_at: Option<Instant>) {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
-        self.state.borrow_mut().pending_frame_callback = None;
+        let mut state = self.state.borrow_mut();
+        state.pending_frame_callback = None;
+        state.last_frame_done = Some(Instant::now());
+        drop(state);
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
             self.frame(signal_at, FrameRequestSource::NativeCallback);
         }

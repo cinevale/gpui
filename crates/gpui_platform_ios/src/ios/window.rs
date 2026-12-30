@@ -653,6 +653,7 @@ impl IosWindowState {
             let force_render = self.force_next_frame.replace(false);
             callback(RequestFrameOptions {
                 force_render,
+                present_target: None,
                 ..Default::default()
             });
         });

@@ -6,7 +6,12 @@ use std::{
     sync::Arc,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
+use std::{
+    ffi::OsString,
+    fs::File,
+    os::fd::AsFd,
+    time::{Duration, Instant},
+};
 #[cfg(feature = "wayland")]
 use std::{io::Read as _, os::fd::AsRawFd};
 
@@ -1306,6 +1311,21 @@ pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bo
     diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
 }
 
+/// The first display refresh after `now`, on the cadence of a known refresh at `tick`.
+/// A frame drawn now is expected on screen then.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn next_refresh_tick(
+    tick: Instant,
+    refresh_interval: Duration,
+    now: Instant,
+) -> Instant {
+    let mut next = tick + refresh_interval;
+    while next <= now {
+        next += refresh_interval;
+    }
+    next
+}
+
 /// Creates an XKB context for keymaps supplied by Wayland or X11.
 ///
 /// Server keymaps are already resolved and need no local keyboard definitions.
@@ -1798,6 +1818,25 @@ mod tests {
     use super::*;
     #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn next_refresh_tick_is_the_first_tick_after_now() {
+        let tick = Instant::now();
+        let interval = Duration::from_micros(16_667);
+        // On time: the next tick.
+        assert_eq!(next_refresh_tick(tick, interval, tick), tick + interval);
+        // Late by 2.5 intervals: skipped ticks aren't targets.
+        assert_eq!(
+            next_refresh_tick(tick, interval, tick + interval * 5 / 2),
+            tick + interval * 3
+        );
+        // Exactly on a tick: that tick is now, so the one after.
+        assert_eq!(
+            next_refresh_tick(tick, interval, tick + interval),
+            tick + interval * 2
+        );
+    }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[gpui::test]

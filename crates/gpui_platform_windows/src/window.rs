@@ -778,6 +778,7 @@ impl WindowsWindowInner {
         if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
             request_frame(RequestFrameOptions {
                 require_presentation: true,
+                present_target: None,
                 ..Default::default()
             });
             self.state.callbacks.request_frame.set(Some(request_frame));

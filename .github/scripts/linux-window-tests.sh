@@ -72,7 +72,7 @@ fi
 
 # GPUI needs a wl_seat even without input; Sway provides one under its headless backend.
 # Let the test windows request their own sizes instead of tiling them.
-printf 'xwayland disable\noutput HEADLESS-1 resolution 1024x768\nfor_window [app_id="^gpui-native-test$"] floating enable\n' > "$XDG_RUNTIME_DIR/sway.conf"
+printf 'xwayland disable\noutput HEADLESS-1 resolution 1024x768@60Hz\nfor_window [app_id="^gpui-native-test$"] floating enable\n' > "$XDG_RUNTIME_DIR/sway.conf"
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
     sway -c "$XDG_RUNTIME_DIR/sway.conf" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
 compositor_pid=$!

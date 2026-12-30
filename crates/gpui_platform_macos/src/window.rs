@@ -3766,6 +3766,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
                 callback(RequestFrameOptions {
                     signal_at,
                     signal_source: FrameRequestSource::NativeCallback,
+                    present_target: None,
                     ..Default::default()
                 });
 
@@ -3898,6 +3899,7 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
+            present_target: None,
             ..Default::default()
         });
 
@@ -3928,6 +3930,7 @@ extern "C" fn step(view: *mut c_void) {
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
+            present_target: None,
             ..Default::default()
         });
         window_state.lock().request_frame_callback = Some(callback);
@@ -3950,6 +3953,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        present_target: None,
         ..Default::default()
     });
     let mut lock = window_state.lock();
@@ -3992,6 +3996,7 @@ fn draw_after_input(this: &AnyObject) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,
+        present_target: None,
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);

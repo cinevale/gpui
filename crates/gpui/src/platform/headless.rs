@@ -146,6 +146,7 @@ fn schedule_frame(executor: &ForegroundExecutor, window: &Weak<RefCell<HeadlessW
                 |callback| {
                     callback(RequestFrameOptions {
                         signal_source: FrameRequestSource::LocalSchedule,
+                        present_target: None,
                         ..Default::default()
                     })
                 },
