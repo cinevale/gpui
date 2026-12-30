@@ -463,9 +463,15 @@ fn dmabuf_import_failure_draws_the_fallback() -> Result<()> {
         )?;
         assert!(!renderer.surface_is_imported(0));
         assert_bars(&pixels, (64, 32), bar_at(64), sdr, "fallback");
+        // Players read this (as `GpuSpecs::supports_dmabuf_video`) to switch to CPU frames.
+        assert!(
+            !renderer.supports_dmabuf(),
+            "a renderer that refused an import still claims dmabuf support"
+        );
     }
     // A producer closing the fd under the image (against `DmaBufImage::new`'s contract) makes the
-    // import fail, and the fallback is drawn.
+    // import fail, and the fallback is drawn. On a fresh renderer, whose import is still on.
+    let mut renderer = WgpuHeadlessRenderer::new()?;
     let closed = memfd(&bytes)?;
     let closed_fd = closed.as_raw_fd();
     let plane = |offset| DmaBufPlane {
@@ -498,11 +504,18 @@ fn dmabuf_import_failure_draws_the_fallback() -> Result<()> {
         pixels.iter().all(|pixel| *pixel == [0, 0, 0, 255]),
         "a frame without a fallback should leave the clear colour"
     );
-    // One entry for the unlisted modifier (three frames, with and without a fallback) and one
-    // for the closed fd's linear frame, on every backend.
-    let logged = renderer.dmabuf_failures_logged();
-    println!("logged: {logged:?}");
-    assert_eq!(logged.len(), 2, "each failure is logged once: {logged:?}");
+    // Each failure is logged once: drawing the same failing frames again logs nothing new.
+    let logged = renderer.dmabuf_failures_logged().len();
+    for _ in 0..3 {
+        render(
+            &mut renderer,
+            VideoImage::DmaBuf(frame(None)?),
+            VideoColor::BT709,
+        )?;
+    }
+    let again = renderer.dmabuf_failures_logged();
+    println!("logged: {again:?}");
+    assert_eq!(again.len(), logged, "a failure was logged twice: {again:?}");
     Ok(())
 }
 

@@ -1897,7 +1897,8 @@ impl WgpuRendererCore {
                             .import(&resources.device, &resources.queue, image)
                             .map(Some),
                         None => Err(anyhow::anyhow!(
-                            "the renderer isn't on a hardware Vulkan GPU with dmabuf import"
+                            "dmabuf import is off on this renderer: no hardware Vulkan GPU with \
+                             dmabuf import, or an earlier import was refused"
                         )),
                     };
                     match imported {
@@ -1924,6 +1925,11 @@ impl WgpuRendererCore {
                             continue;
                         }
                         Err(error) => {
+                            // shortcut: one refusal turns import off for this renderer (until
+                            // device recovery), so `supports_dmabuf_video` tells players to send CPU
+                            // frames and a failing import isn't retried every redraw; make it
+                            // per (format, modifier) if a GPU turns out to refuse only some.
+                            resources.dmabuf_importer = None;
                             let key = (image.format(), image.modifier(), format!("{error:#}"));
                             if !resources.dmabuf_failures_logged.contains(&key) {
                                 let (format, modifier, reason) = &key;
