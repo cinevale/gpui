@@ -506,6 +506,59 @@ fn dmabuf_import_failure_draws_the_fallback() -> Result<()> {
     Ok(())
 }
 
+/// The acquire must keep what the producer wrote: from `GENERAL` (an old layout of `UNDEFINED`
+/// lets the driver discard the contents), owned by the external producer until our queue.
+#[test]
+fn the_acquire_keeps_what_the_producer_wrote() {
+    use ash::vk;
+    let barrier = super::acquire_barrier(vk::Image::null(), 3);
+    assert_eq!(barrier.old_layout, vk::ImageLayout::GENERAL);
+    assert_eq!(
+        barrier.new_layout,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    );
+    assert_eq!(barrier.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
+    assert_eq!(barrier.dst_queue_family_index, 3);
+    assert_eq!(barrier.dst_access_mask, vk::AccessFlags::SHADER_READ);
+    assert_eq!(
+        barrier.subresource_range.aspect_mask,
+        vk::ImageAspectFlags::COLOR
+    );
+}
+
+/// A frame can fail after its planes were imported and their acquire submitted, but before
+/// any draw samples them. Dropping it then must not free images the acquire still uses.
+#[test]
+#[ignore = "needs /dev/udmabuf and a hardware Vulkan GPU"]
+fn an_import_outlives_its_acquire_when_the_frame_is_dropped() -> Result<()> {
+    let _serial = serial();
+    let renderer = WgpuHeadlessRenderer::new()?;
+    ensure!(renderer.supports_dmabuf(), "the GPU can't import dmabufs");
+    let planes = encode(
+        CpuFormat::Nv12,
+        (64, 32),
+        BT709,
+        YCbCrRange::Limited,
+        bar_at(64),
+    );
+    let (image, fds) = dmabuf_frame(&planes, Planes::TwoDmabufs, 0, None)?;
+    let mut importer =
+        super::DmaBufImporter::new(renderer.device()).context("no dmabuf importer")?;
+    let frame = importer.import(renderer.device(), renderer.queue(), &image)?;
+    drop(image);
+    // No draw is submitted, as when the frame fails; nothing here polls, so no callback runs yet.
+    drop(frame);
+    assert!(
+        Arc::strong_count(&fds) > 1,
+        "the images were released while their acquire was still pending"
+    );
+    renderer
+        .device()
+        .poll(wgpu::PollType::wait_indefinitely())?;
+    assert_eq!(Arc::strong_count(&fds), 1, "the images were never released");
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs /dev/udmabuf and a hardware Vulkan GPU"]
 fn retired_dmabuf_frames_are_released_after_the_gpu() -> Result<()> {
