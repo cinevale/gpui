@@ -422,6 +422,8 @@ fn headless_renderer_draws_dmabuf_frames() -> Result<()> {
 fn dmabuf_import_failure_draws_the_fallback() -> Result<()> {
     let _serial = serial();
     let mut renderer = WgpuHeadlessRenderer::new()?;
+    // On a GPU that imports dmabufs; on one that doesn't (lavapipe), support is false throughout.
+    let supported = renderer.supports_dmabuf();
     const UNLISTED_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff;
     let planes = encode(
         CpuFormat::Nv12,
@@ -463,6 +465,11 @@ fn dmabuf_import_failure_draws_the_fallback() -> Result<()> {
         )?;
         assert!(!renderer.surface_is_imported(0));
         assert_bars(&pixels, (64, 32), bar_at(64), sdr, "fallback");
+        assert_eq!(
+            renderer.supports_dmabuf(),
+            supported,
+            "a refused frame that drew its fallback changed dmabuf support"
+        );
     }
     // A producer closing the fd under the image (against `DmaBufImage::new`'s contract) makes the
     // import fail, and the fallback is drawn.
@@ -497,6 +504,11 @@ fn dmabuf_import_failure_draws_the_fallback() -> Result<()> {
     assert!(
         pixels.iter().all(|pixel| *pixel == [0, 0, 0, 255]),
         "a frame without a fallback should leave the clear colour"
+    );
+    // That frame drew nothing, so players are told to send CPU frames.
+    assert!(
+        !renderer.supports_dmabuf(),
+        "a refused frame without a fallback left dmabuf support on"
     );
     // One entry for the unlisted modifier (three frames, with and without a fallback) and one
     // for the closed fd's linear frame, on every backend.
@@ -556,6 +568,44 @@ fn an_import_outlives_its_acquire_when_the_frame_is_dropped() -> Result<()> {
         .device()
         .poll(wgpu::PollType::wait_indefinitely())?;
     assert_eq!(Arc::strong_count(&fds), 1, "the images were never released");
+    Ok(())
+}
+
+/// A refusal about one frame's layout (NVK before Mesa 26.1 refuses a one-fd frame with a plane at a
+/// non-zero offset) mustn't stop the renderer importing frames it can take.
+#[test]
+#[ignore = "needs /dev/udmabuf and a hardware Vulkan GPU"]
+fn a_layout_refusal_leaves_import_on_for_other_frames() -> Result<()> {
+    let _serial = serial();
+    let mut renderer = WgpuHeadlessRenderer::new()?;
+    ensure!(renderer.supports_dmabuf(), "the GPU can't import dmabufs");
+    let planes = encode(
+        CpuFormat::Nv12,
+        (64, 32),
+        BT709,
+        YCbCrRange::Limited,
+        bar_at(64),
+    );
+    // No fallback: if refused, it draws nothing and support turns off, but import must stay on.
+    let (one_fd, _one_fd_owner) = dmabuf_frame(&planes, Planes::OneDmabuf, 0, None)?;
+    render(&mut renderer, VideoImage::DmaBuf(one_fd), VideoColor::BT709)?;
+    let first_refused = !renderer.surface_is_imported(0);
+    let (two_fds, _two_fds_owner) = dmabuf_frame(&planes, Planes::TwoDmabufs, 0, None)?;
+    let pixels = render(
+        &mut renderer,
+        VideoImage::DmaBuf(two_fds),
+        VideoColor::BT709,
+    )?;
+    assert!(
+        renderer.surface_is_imported(0),
+        "a two-fd frame wasn't imported after the one-fd frame (refused: {first_refused})"
+    );
+    assert_bars(&pixels, (64, 32), bar_at(64), sdr, "two-fd frame");
+    assert_eq!(
+        renderer.supports_dmabuf(),
+        !first_refused,
+        "dmabuf support should be off exactly when a frame without a fallback was refused"
+    );
     Ok(())
 }
 

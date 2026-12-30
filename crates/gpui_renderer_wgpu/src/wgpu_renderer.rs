@@ -215,6 +215,11 @@ struct WgpuResources {
     /// The dmabuf import failures already logged, so each is logged once.
     #[cfg(target_os = "linux")]
     dmabuf_failures_logged: gpui_util::collections::FxHashSet<(CpuFormat, u64, String)>,
+    /// Whether a dmabuf frame with no CPU fallback was refused, so drew nothing. Import stays on for frames
+    /// the device can take (refusals can be about one layout or modifier), but players are told, through
+    /// `GpuSpecs::supports_dmabuf_video`, to send CPU frames instead.
+    #[cfg(target_os = "linux")]
+    dmabuf_refused_without_fallback: bool,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
@@ -240,6 +245,15 @@ enum SurfaceTextures {
     /// textures keep their own clone of `image` until the GPU is done with them.
     #[cfg(target_os = "linux")]
     Imported { image: gpui::DmaBufImage },
+}
+
+impl WgpuResources {
+    /// Whether players should send dmabuf frames: the device imports them, and none without a CPU
+    /// fallback has been refused (it would have drawn nothing).
+    #[cfg(target_os = "linux")]
+    fn supports_dmabuf_video(&self) -> bool {
+        self.dmabuf_importer.is_some() && !self.dmabuf_refused_without_fallback
+    }
 }
 
 struct CachedTextureBindGroup {
@@ -1167,7 +1181,7 @@ impl WgpuRenderer {
             driver_name: adapter_info.driver.clone(),
             driver_info: adapter_info.driver_info.clone(),
             #[cfg(target_os = "linux")]
-            supports_dmabuf_video: self.core()?.resources.dmabuf_importer.is_some(),
+            supports_dmabuf_video: self.core()?.resources.supports_dmabuf_video(),
             #[cfg(not(target_os = "linux"))]
             supports_dmabuf_video: false,
         })
@@ -1422,6 +1436,8 @@ impl WgpuRendererCore {
                 dmabuf_importer: crate::dmabuf::DmaBufImporter::new(&context.device),
                 #[cfg(target_os = "linux")]
                 dmabuf_failures_logged: Default::default(),
+                #[cfg(target_os = "linux")]
+                dmabuf_refused_without_fallback: false,
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
@@ -1940,6 +1956,7 @@ impl WgpuRendererCore {
                             match image.fallback() {
                                 Some(planes) => planes,
                                 None => {
+                                    resources.dmabuf_refused_without_fallback = true;
                                     *slot = None;
                                     continue;
                                 }
@@ -3206,7 +3223,7 @@ impl WgpuHeadlessRenderer {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn supports_dmabuf(&self) -> bool {
-        self.core.resources().dmabuf_importer.is_some()
+        self.core.resources().supports_dmabuf_video()
     }
 
     #[cfg(all(test, target_os = "linux"))]
