@@ -391,6 +391,7 @@ impl WebWindow {
                         force_render: true,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
+                        present_target: None,
                     })
                 },
             );
@@ -465,6 +466,7 @@ impl WebWindowInner {
                         force_render: false,
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
+                        present_target: None,
                     })
                 },
             );

@@ -53,7 +53,8 @@ use super::{
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, next_refresh_tick,
+    open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -829,6 +830,8 @@ impl X11Client {
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),
                         signal_source: FrameRequestSource::NativeCallback,
+                        // Expose redraws aren't paced by the refresh timer.
+                        present_target: None,
                     });
                 }
             }
@@ -2047,6 +2050,7 @@ impl X11ClientState {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
+                    let present_target = next_refresh_tick(instant, refresh_rate, Instant::now());
                     let xcb_connection = {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
@@ -2059,6 +2063,7 @@ impl X11ClientState {
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,
+                                present_target: Some(present_target),
                             });
                         }
                         xcb_connection
@@ -2066,10 +2071,7 @@ impl X11ClientState {
                     client.process_x11_events(&xcb_connection).log_err();
 
                     // Take into account that some frames have been skipped
-                    let now = Instant::now();
-                    while instant < now {
-                        instant += refresh_rate;
-                    }
+                    instant = next_refresh_tick(instant, refresh_rate, Instant::now());
                     calloop::timer::TimeoutAction::ToInstant(instant)
                 }
             })

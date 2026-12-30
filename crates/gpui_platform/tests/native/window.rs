@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, mem, rc::Rc, time::Instant};
 
 use crate::{
     desktop::window_options,
@@ -156,4 +156,103 @@ async fn refresh_in_a_frame_redraws_before_the_follow_up(cx: &mut AsyncApp) {
         .unwrap();
     let (before, after) = redrawn.await.unwrap();
     assert!(after > before, "refresh did not redraw the root view");
+}
+
+/// Each render's start time and the window's frame target at that moment.
+type FrameTargetSamples = Vec<(Instant, Option<Instant>)>;
+
+struct SampleFrameTargets {
+    samples: FrameTargetSamples,
+    send: Option<oneshot::Sender<FrameTargetSamples>>,
+}
+
+impl Render for SampleFrameTargets {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.samples
+            .push((Instant::now(), window.next_frame_target()));
+        if self.samples.len() < 30 {
+            window.request_animation_frame();
+        } else if let Some(send) = self.send.take() {
+            let _ = send.send(mem::take(&mut self.samples));
+        }
+        Empty
+    }
+}
+
+#[test]
+async fn next_frame_target_is_the_coming_refresh(cx: &mut AsyncApp) {
+    let (send, samples) = oneshot::channel();
+    // Use a non-focusing popup so other windows don't occlude the frame source.
+    let options = WindowOptions {
+        show: true,
+        kind: gpui::WindowKind::PopUp,
+        ..window_options()
+    };
+    let handle = cx
+        .open_window(options, |_, cx| {
+            cx.new(|_| SampleFrameTargets {
+                samples: Vec::new(),
+                send: Some(send),
+            })
+        })
+        .await
+        .unwrap();
+    let samples = samples.await.unwrap();
+    let display_interval = handle
+        .update(cx, |_, window, cx| {
+            window
+                .display(cx)
+                .and_then(|display| display.refresh_interval())
+        })
+        .unwrap();
+    let compositor = cx.update(|cx| cx.compositor_name());
+    let targets: Vec<_> = samples
+        .iter()
+        .filter_map(|&(now, target)| Some((now, target?)))
+        .collect();
+    match compositor {
+        // X11 paces every animation frame by its refresh timer; Wayland by frame callbacks,
+        // apart from frames GPUI wakes itself.
+        "X11" | "Wayland" => assert!(
+            targets.len() * 2 >= samples.len(),
+            "{compositor}: only {} of {} frames had a target",
+            targets.len(),
+            samples.len()
+        ),
+        _ => {
+            assert!(
+                targets.is_empty(),
+                "{compositor} doesn't report frame targets yet"
+            );
+            return;
+        }
+    }
+    // The X11 timer's ticks are a fixed interval apart; Wayland's is the output's refresh.
+    let interval = display_interval.unwrap_or_else(|| {
+        targets
+            .windows(2)
+            .map(|pair| pair[1].1 - pair[0].1)
+            .min()
+            .expect("at least two targets")
+    });
+    for &(now, target) in &targets {
+        assert!(
+            target > now,
+            "{compositor}: target {target:?} is not after render at {now:?}"
+        );
+        assert!(
+            target - now <= interval,
+            "{compositor}: target {:?} ahead of render, more than one refresh ({interval:?})",
+            target - now
+        );
+    }
+    if compositor == "X11" {
+        for pair in targets.windows(2) {
+            let step = pair[1].1 - pair[0].1;
+            assert!(
+                !step.is_zero() && (step.as_nanos() % interval.as_nanos()) == 0,
+                "X11 targets {step:?} apart, not a whole number of {interval:?} ticks"
+            );
+        }
+    }
 }
