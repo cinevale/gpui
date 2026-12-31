@@ -309,6 +309,15 @@ fn simulated_mouse_motion_restores_the_cursor() {
 }
 
 #[test]
+fn an_app_can_hide_the_cursor_until_the_mouse_moves() {
+    let mut cx = TestAppContext::single().add_empty_window();
+    cx.update(|_, cx| cx.hide_cursor_until_mouse_moves());
+    assert!(!cx.platform().is_cursor_visible());
+    cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+    assert!(cx.platform().is_cursor_visible());
+}
+
+#[test]
 fn test_simulate_scale_factor_change() {
     let mut cx = TestAppContext::single().add_empty_window();
     let viewport_size = cx.update(|window, _| {

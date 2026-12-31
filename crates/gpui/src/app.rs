@@ -1422,6 +1422,13 @@ impl App {
         self.cursor_hide_mode = mode;
     }
 
+    /// Hides the cursor until the mouse next moves, as GPUI does on typing,
+    /// for an app's own reasons: a video player's controls fading out over a
+    /// still picture. Does nothing on platforms without a cursor.
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns whether the cursor is currently visible according to the
     /// platform. This will report `false` after a keyboard input has hidden
     /// the cursor and the user has not yet moved the mouse to restore it.
