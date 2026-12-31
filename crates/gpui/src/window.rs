@@ -2162,7 +2162,7 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_insets_changed(Box::new({
@@ -2173,7 +2173,7 @@ impl Window {
                     .with_context(|| {
                         format!("handling insets change for window {:?}", handle.window_id())
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_resize(Box::new({
@@ -2182,7 +2182,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
                     .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_moved(Box::new({
@@ -2191,7 +2191,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
                     .with_context(|| format!("handling move for window {:?}", handle.window_id()))
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_display_changed(Box::new({
@@ -2215,7 +2215,7 @@ impl Window {
                                     handle.window_id()
                                 )
                             })
-                            .log_err();
+                            .log_unless_removed(handle, &cx);
                     })
                     .detach();
             }
@@ -2231,7 +2231,7 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_active_status_change(Box::new({
@@ -2264,7 +2264,7 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_visibility_change(Box::new({
@@ -2280,7 +2280,7 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_hover_status_change(Box::new({
@@ -2297,7 +2297,7 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             }
         }));
         platform_window.on_input({
@@ -2308,7 +2308,7 @@ impl Window {
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
-                    .log_err()
+                    .log_unless_removed(handle, &cx)
                     .unwrap_or(DispatchEventResult::default())
             })
         });
@@ -2330,7 +2330,7 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err()
+                    .log_unless_removed(handle, &cx)
                     .unwrap_or(None)
             })
         });
@@ -2365,7 +2365,7 @@ impl Window {
                     .with_context(|| {
                         format!("focusing a native view in window {:?}", handle.window_id())
                     })
-                    .log_err();
+                    .log_unless_removed(handle, &cx);
             })
         });
         #[cfg(target_os = "macos")]
@@ -8826,6 +8826,29 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
     }
 }
 
+/// Whether `handle`'s window has been removed: it no longer has a slot in the app. (A window that's being updated is
+/// taken out of its slot but keeps it.) `false` when the app can't be reached right now.
+fn window_removed(handle: AnyWindowHandle, cx: &crate::AsyncApp) -> bool {
+    cx.try_update(|cx| !cx.windows.contains_key(handle.window_id()))
+        .unwrap_or(false)
+}
+
+/// Logs a failed update from an OS callback, except for a window that's been removed: the OS can still report on a
+/// window GPUI has already removed (AppKit tells a closing key window it resigned key), and that isn't an error.
+trait LogUnlessRemoved<T> {
+    fn log_unless_removed(self, handle: AnyWindowHandle, cx: &crate::AsyncApp) -> Option<T>;
+}
+
+impl<T> LogUnlessRemoved<T> for Result<T> {
+    #[track_caller]
+    fn log_unless_removed(self, handle: AnyWindowHandle, cx: &crate::AsyncApp) -> Option<T> {
+        if self.is_err() && window_removed(handle, cx) {
+            return None;
+        }
+        self.log_err()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -8848,6 +8871,27 @@ mod tests {
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
         size,
     };
+
+    // AppKit tells a closing key window it resigned key after GPUI has removed the window; that report was logged
+    // as an error on every close. The native test app on macOS can't become active, so the decision is tested here.
+    #[gpui::test]
+    fn only_a_removed_window_is_skipped_by_os_callback_logging(cx: &mut TestAppContext) {
+        let handle = AnyWindowHandle::from(cx.add_window(|_, _| Empty));
+        let async_cx = cx.to_async();
+        // There: a failed update would be a real error, so it's logged.
+        assert!(!super::window_removed(handle, &async_cx));
+        // Taken out of its slot by an update in progress, with the app busy: still not removed.
+        handle
+            .update(cx, |_, _, _| {
+                assert!(!super::window_removed(handle, &async_cx))
+            })
+            .unwrap();
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        // Gone: reports about it are expected and skipped.
+        assert!(super::window_removed(handle, &async_cx));
+    }
 
     #[gpui::test]
     fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
