@@ -279,9 +279,35 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
         dialog_options |= FOS_PICKFOLDERS;
     }
 
-    // SAFETY: The dialog copies its label and show_dialog keeps the owner alive through Show.
+    // The kinds of file, each "Videos" with "*.mkv;*.MKV;...". The strings live until Show returns.
+    let filter_names: Vec<HSTRING> = options
+        .filters
+        .iter()
+        .map(|f| HSTRING::from(f.name.as_ref()))
+        .collect();
+    let filter_specs: Vec<HSTRING> = options
+        .filters
+        .iter()
+        .map(|f| HSTRING::from(f.patterns().join(";")))
+        .collect();
+    let filters: Vec<COMDLG_FILTERSPEC> = filter_names
+        .iter()
+        .zip(&filter_specs)
+        .map(|(name, spec)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+
+    // SAFETY: The dialog copies its label and file types, show_dialog keeps the owner alive through Show, and the
+    // strings the file types point at live until this function returns.
     unsafe {
         folder_dialog.SetOptions(dialog_options)?;
+
+        if !filters.is_empty() && !options.directories {
+            folder_dialog.SetFileTypes(&filters)?;
+            folder_dialog.SetFileTypeIndex(1)?;
+        }
 
         if let Some(prompt) = options.prompt {
             let prompt: &str = &prompt;

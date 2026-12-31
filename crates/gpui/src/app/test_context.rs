@@ -1448,6 +1448,10 @@ mod tests {
                 multiple: true,
                 starting_directory: Some(PathBuf::from("/projects")),
                 prompt: None,
+                filters: vec![
+                    crate::PathFilter::new("Videos", &["mkv", ".mp4"]),
+                    crate::PathFilter::new("All files", &[]),
+                ],
             })
         });
         assert!(cx.platform().did_prompt_for_paths());
@@ -1458,6 +1462,7 @@ mod tests {
             move |options| {
                 assert!(options.multiple);
                 assert_eq!(options.starting_directory, Some(PathBuf::from("/projects")));
+                assert_eq!(options.filters.len(), 2, "the filters reach the platform");
                 Some(selected)
             }
         });
@@ -1476,6 +1481,7 @@ mod tests {
                 multiple: false,
                 starting_directory: None,
                 prompt: None,
+                filters: Vec::new(),
             })
         });
 

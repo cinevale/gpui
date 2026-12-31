@@ -3424,6 +3424,56 @@ pub struct PathPromptOptions {
     pub starting_directory: Option<PathBuf>,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// The kinds of file offered, in order, the first chosen to start
+    /// ("Videos", then "All files"). Empty offers any file. Windows and Linux
+    /// show them as a list; macOS has no list, so it allows the files of every
+    /// kind (any file when a kind has no extensions).
+    pub filters: Vec<PathFilter>,
+}
+
+/// A kind of file a file dialog offers: a name and its extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathFilter {
+    /// What the kind is called ("Videos").
+    pub name: SharedString,
+    /// Its file name extensions, without the dot ("mkv"). Empty means any file.
+    pub extensions: Vec<SharedString>,
+}
+
+impl PathFilter {
+    /// A kind called `name` with these extensions (without the dot; none means any file).
+    pub fn new(name: impl Into<SharedString>, extensions: &[&str]) -> Self {
+        Self {
+            name: name.into(),
+            extensions: extensions
+                .iter()
+                .map(|e| SharedString::from(e.trim_start_matches('.').to_owned()))
+                .collect(),
+        }
+    }
+
+    /// Whether it offers any file.
+    pub fn is_any_file(&self) -> bool {
+        self.extensions.is_empty() || self.extensions.iter().any(|e| e.as_ref() == "*")
+    }
+
+    /// Its file name patterns, `*.mkv`, in lower and upper case (case-sensitive
+    /// file choosers miss `FILM.MKV` otherwise); `*` for any file.
+    pub fn patterns(&self) -> Vec<String> {
+        if self.is_any_file() {
+            return vec!["*".to_owned()];
+        }
+        let mut patterns = Vec::new();
+        for extension in &self.extensions {
+            for case in [extension.to_lowercase(), extension.to_uppercase()] {
+                let pattern = format!("*.{case}");
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
+            }
+        }
+        patterns
+    }
 }
 
 /// What kind of prompt styling to show
@@ -4288,5 +4338,19 @@ mod tests {
         let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
         assert_eq!(layout.left, [None, None, None]);
         assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
+    }
+}
+
+#[cfg(test)]
+mod path_filter_tests {
+    #[test]
+    fn path_filters_match_either_case_and_an_empty_one_is_any_file() {
+        let videos = super::PathFilter::new("Videos", &["mkv", ".MP4"]);
+        assert_eq!(videos.patterns(), ["*.mkv", "*.MKV", "*.mp4", "*.MP4"]);
+        assert!(!videos.is_any_file());
+        let any = super::PathFilter::new("All files", &[]);
+        assert!(any.is_any_file());
+        assert_eq!(any.patterns(), ["*"]);
+        assert!(super::PathFilter::new("Everything", &["*"]).is_any_file());
     }
 }

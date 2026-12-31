@@ -851,6 +851,17 @@ impl Platform for LinuxPlatform {
                     "Open File"
                 };
 
+                let filters: Vec<ashpd::desktop::file_chooser::FileFilter> = options
+                    .filters
+                    .iter()
+                    .map(|filter| {
+                        filter.patterns().iter().fold(
+                            ashpd::desktop::file_chooser::FileFilter::new(&filter.name),
+                            |portal, pattern| portal.glob(pattern),
+                        )
+                    })
+                    .collect();
+                let first_filter = filters.first().cloned();
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
                     .current_folder::<PathBuf>(directory.await)
                     .unwrap_or_default()
@@ -860,6 +871,8 @@ impl Platform for LinuxPlatform {
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
                     .directory(options.directories)
+                    .filters(filters)
+                    .current_filter(first_filter)
                     .send()
                     .await
                 {

@@ -15,10 +15,10 @@ use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
     ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
-    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathFilter, PathPromptOptions,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    PowerMode, Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind,
+    WindowParams, WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -42,6 +42,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
 };
+use objc2_uniform_type_identifiers::UTType;
 use parking_lot::Mutex;
 use semver::Version;
 use std::{
@@ -922,6 +923,21 @@ impl Platform for MacPlatform {
                     .and_then(NSURL::from_directory_path)
                 {
                     panel.setDirectoryURL(Some(&url));
+                }
+                // No list of kinds on macOS: the files of every kind are allowed, any file when a kind has no
+                // extensions. An extension macOS has no type for is left out.
+                if !options.filters.is_empty()
+                    && !options.filters.iter().any(PathFilter::is_any_file)
+                {
+                    let types: Vec<Retained<UTType>> = options
+                        .filters
+                        .iter()
+                        .flat_map(|f| f.extensions.iter())
+                        .filter_map(|e| UTType::typeWithFilenameExtension(&NSString::from_str(e)))
+                        .collect();
+                    if !types.is_empty() {
+                        panel.setAllowedContentTypes(&NSArray::from_retained_slice(&types));
+                    }
                 }
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
