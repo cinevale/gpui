@@ -7445,6 +7445,22 @@ impl Window {
         self.platform_window.request_attention();
     }
 
+    /// Keeps the window above other apps' windows, or back to normal (a video player's "Float on Top"). Only where
+    /// [`Window::can_be_always_on_top`] says so (macOS); elsewhere nothing happens.
+    pub fn set_always_on_top(&self, on_top: bool) {
+        self.platform_window.set_always_on_top(on_top);
+    }
+
+    /// Whether the window is kept above other apps' windows.
+    pub fn is_always_on_top(&self) -> bool {
+        self.platform_window.is_always_on_top()
+    }
+
+    /// Whether this platform can keep the window above other apps' windows.
+    pub fn can_be_always_on_top(&self) -> bool {
+        self.platform_window.can_be_always_on_top()
+    }
+
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();

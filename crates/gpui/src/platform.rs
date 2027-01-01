@@ -1439,6 +1439,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
+    /// Keeps the window above other apps' windows (a video player's "Float on Top"), or back to normal. Where the
+    /// platform can't (the default), nothing happens and [`Self::is_always_on_top`] stays false.
+    fn set_always_on_top(&self, _on_top: bool) {}
+    /// Whether the window is kept above other apps' windows.
+    fn is_always_on_top(&self) -> bool {
+        false
+    }
+    /// Whether [`Self::set_always_on_top`] does anything here.
+    fn can_be_always_on_top(&self) -> bool {
+        false
+    }
     fn is_fullscreen(&self) -> bool;
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {

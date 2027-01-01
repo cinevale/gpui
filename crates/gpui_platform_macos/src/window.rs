@@ -2213,6 +2213,36 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn set_always_on_top(&self, on_top: bool) {
+        let this = self.0.lock();
+        let window = this.native_window;
+        let closed = this.closed.clone();
+        let level = if on_top {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        };
+        this.foreground_executor
+            .spawn(async move {
+                // SAFETY: `window` is a live `NSWindow` checked by `if_window_not_closed`, on the main thread.
+                if_window_not_closed(closed, || unsafe {
+                    let _: () = msg_send![window, setLevel: level];
+                })
+            })
+            .detach();
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        let window = self.0.lock().native_window;
+        // SAFETY: the window this state owns, read on the main thread (where platform windows are used).
+        let level: NSInteger = unsafe { msg_send![window, level] };
+        level >= NSFloatingWindowLevel
+    }
+
+    fn can_be_always_on_top(&self) -> bool {
+        true
+    }
+
     fn toggle_simple_fullscreen(&self) {
         let state = self.0.clone();
         let marker = self.1;
