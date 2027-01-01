@@ -1263,7 +1263,7 @@ impl MetalRenderer {
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
             );
 
-            let shader_color = video.shader_color();
+            let shader_color = surface.shader_color();
             let (y_format, cb_cr_format) = match video.bit_depth() {
                 BitDepth::Eight => (MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm),
                 BitDepth::Ten => (MTLPixelFormat::R16Unorm, MTLPixelFormat::RG16Unorm),
@@ -2239,6 +2239,15 @@ mod tests {
 
     /// Draws `surface` over a 16x16 target and returns its first pixel as RGBA.
     fn render_surface(renderer: &mut MetalRenderer, surface: VideoSurface) -> [u8; 4] {
+        render_adjusted_surface(renderer, surface, gpui::PictureAdjust::NONE)
+    }
+
+    /// As [`render_surface`], with the picture adjusted.
+    fn render_adjusted_surface(
+        renderer: &mut MetalRenderer,
+        surface: VideoSurface,
+        adjust: gpui::PictureAdjust,
+    ) -> [u8; 4] {
         let bounds = Bounds {
             origin: Point::default(),
             size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
@@ -2249,6 +2258,7 @@ mod tests {
             bounds,
             content_mask: ContentMask { bounds },
             surface,
+            adjust,
         });
         scene.finish();
         let image = renderer
@@ -2256,6 +2266,57 @@ mod tests {
             .unwrap();
         let [blue, green, red, alpha] = image.pixels()[0];
         [red, green, blue, alpha]
+    }
+
+    /// The picture's adjustments reach the drawn pixels: brightness, saturation (to grey) and gamma, on the GPU.
+    #[test]
+    fn picture_adjustments_change_the_drawn_pixels() {
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        // Full-range mid grey, and a full-range red.
+        let frame = |codes: [u8; 3]| VideoSurface {
+            image: VideoImage::Cpu(cpu_planes(16, 16, codes)),
+            color: VideoColor {
+                range: YCbCrRange::Full,
+                ..VideoColor::BT709
+            },
+        };
+        let none = gpui::PictureAdjust::NONE;
+        let grey = render_adjusted_surface(&mut renderer, frame([128; 3]), none);
+        assert!(grey[0].abs_diff(128) <= 2, "{grey:?}");
+        let brighter = render_adjusted_surface(
+            &mut renderer,
+            frame([128; 3]),
+            gpui::PictureAdjust {
+                brightness: 1.2,
+                ..none
+            },
+        );
+        // +0.2 of full scale, 51 codes.
+        assert!(brighter[0].abs_diff(179) <= 3, "{brighter:?}");
+        let lighter = render_adjusted_surface(
+            &mut renderer,
+            frame([128; 3]),
+            gpui::PictureAdjust { gamma: 2.0, ..none },
+        );
+        // 0.502 ^ (1 / 2) = 0.709: 181.
+        assert!(lighter[0].abs_diff(181) <= 3, "{lighter:?}");
+        let red = [76, 85, 255];
+        let plain = render_adjusted_surface(&mut renderer, frame(red), none);
+        assert!(plain[0] > 200 && plain[1] < 40, "{plain:?}");
+        let grey_red = render_adjusted_surface(
+            &mut renderer,
+            frame(red),
+            gpui::PictureAdjust {
+                saturation: 0.0,
+                ..none
+            },
+        );
+        assert!(
+            grey_red[0].abs_diff(grey_red[1]) <= 1 && grey_red[1].abs_diff(grey_red[2]) <= 1,
+            "{grey_red:?}"
+        );
     }
 
     #[test]
@@ -2400,6 +2461,7 @@ mod tests {
             bounds,
             content_mask: ContentMask { bounds },
             surface: image_buffer.clone().into(),
+            adjust: Default::default(),
         });
         drop(image_buffer);
         scene.finish();

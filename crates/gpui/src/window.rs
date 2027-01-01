@@ -5825,6 +5825,16 @@ impl Window {
         bounds: Bounds<Pixels>,
         surface: impl Into<crate::VideoSurface>,
     ) {
+        self.paint_adjusted_surface(bounds, surface, crate::PictureAdjust::NONE);
+    }
+
+    /// As [`Window::paint_surface`], with the picture adjusted as it's drawn (VLC's Adjust Image), on the GPU.
+    pub fn paint_adjusted_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        surface: impl Into<crate::VideoSurface>,
+        adjust: crate::PictureAdjust,
+    ) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -5836,6 +5846,7 @@ impl Window {
             bounds,
             content_mask,
             surface: surface.into(),
+            adjust,
         });
     }
 

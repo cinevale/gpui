@@ -69,6 +69,18 @@ impl VideoSurface {
         }
     }
 
+    /// The values a surface shader needs to turn this frame's samples into display RGB, with the picture adjusted
+    /// by `adjust` (folded into the matrix, and the gamma exponent).
+    pub fn shader_color_with(&self, adjust: &PictureAdjust) -> SurfaceShaderColor {
+        let mut color = self.shader_color();
+        if !adjust.is_none() {
+            let adjust = adjust.clamped();
+            color.ycbcr_to_rgb = self.color.ycbcr_to_rgb_adjusted(self.bit_depth(), &adjust);
+            color.gamma = 1.0 / adjust.gamma;
+        }
+        color
+    }
+
     /// The values a surface shader needs to turn this frame's samples into display RGB.
     pub fn shader_color(&self) -> SurfaceShaderColor {
         let VideoColor {
@@ -86,7 +98,7 @@ impl VideoSurface {
             },
             bt2020_primaries: (primaries == ColorPrimaries::Bt2020) as u32,
             packed_16_bit: 0,
-            _pad: 0,
+            gamma: 1.0,
         }
     }
 }
@@ -105,8 +117,87 @@ pub struct SurfaceShaderColor {
     /// Set to 1 by renderers that upload 16-bit samples as pairs of 8-bit channels (low, high),
     /// for the shader to recombine before decoding.
     pub packed_16_bit: u32,
-    #[doc(hidden)]
-    pub _pad: u32,
+    /// The exponent the display RGB is raised to ([`PictureAdjust::gamma`]'s inverse); 1 leaves it, and shaders
+    /// take 0 or less as 1.
+    pub gamma: f32,
+}
+
+/// VLC's Adjust Image: brightness, contrast, saturation, hue and gamma, applied as the frame is drawn (on the GPU,
+/// with no copy). Brightness, contrast, saturation and hue act on Y'CbCr as VLC's `adjust` filter does and are
+/// folded into the conversion matrix; gamma raises the drawn RGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PictureAdjust {
+    /// 0 to 2; 1 leaves it. Adds `brightness - 1` to luma.
+    pub brightness: f32,
+    /// 0 to 2; 1 leaves it. Scales luma around its middle.
+    pub contrast: f32,
+    /// 0 to 3; 1 leaves it, 0 is grey.
+    pub saturation: f32,
+    /// Degrees, -180 to 180; 0 leaves it. Turns the chroma.
+    pub hue: f32,
+    /// 0.01 to 10; 1 leaves it. Above 1 lightens the middle tones.
+    pub gamma: f32,
+}
+
+impl PictureAdjust {
+    /// Nothing changed.
+    pub const NONE: Self = Self {
+        brightness: 1.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        hue: 0.0,
+        gamma: 1.0,
+    };
+
+    /// Whether it changes nothing.
+    pub fn is_none(&self) -> bool {
+        *self == Self::NONE
+    }
+
+    /// Each value within its range (a value that isn't a number is taken as unchanged).
+    pub fn clamped(self) -> Self {
+        let fit = |v: f32, min: f32, max: f32, none: f32| {
+            if v.is_nan() { none } else { v.clamp(min, max) }
+        };
+        Self {
+            brightness: fit(self.brightness, 0.0, 2.0, 1.0),
+            contrast: fit(self.contrast, 0.0, 2.0, 1.0),
+            saturation: fit(self.saturation, 0.0, 3.0, 1.0),
+            hue: fit(self.hue, -180.0, 180.0, 0.0),
+            gamma: fit(self.gamma, 0.01, 10.0, 1.0),
+        }
+    }
+
+    /// Column-major, on normalized `(Y', Cb', Cr', 1)` (Y' in 0..=1, chroma in -0.5..=0.5), as VLC's `adjust`:
+    /// luma scaled by contrast around 0.5 and moved by brightness; chroma turned by hue and scaled by saturation.
+    fn matrix(&self) -> [[f32; 4]; 4] {
+        let (sin, cos) = self.hue.to_radians().sin_cos();
+        let s = self.saturation;
+        let c = self.contrast;
+        [
+            [c, 0.0, 0.0, 0.0],
+            [0.0, s * cos, -s * sin, 0.0],
+            [0.0, s * sin, s * cos, 0.0],
+            [0.5 - 0.5 * c + (self.brightness - 1.0), 0.0, 0.0, 1.0],
+        ]
+    }
+}
+
+impl Default for PictureAdjust {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// `a * b` for column-major 4x4 matrices.
+fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    for (col, out_col) in out.iter_mut().enumerate() {
+        for (row, value) in out_col.iter_mut().enumerate() {
+            *value = (0..4).map(|k| a[k][row] * b[col][k]).sum();
+        }
+    }
+    out
 }
 
 impl SurfaceShaderColor {
@@ -553,9 +644,22 @@ pub enum YCbCrRange {
 }
 
 impl VideoColor {
+    /// As [`Self::ycbcr_to_rgb`], with `adjust` applied to the normalized Y'CbCr between decoding and conversion.
+    pub fn ycbcr_to_rgb_adjusted(&self, depth: BitDepth, adjust: &PictureAdjust) -> [[f32; 4]; 4] {
+        let (normalize, convert) = self.ycbcr_steps(depth);
+        mat_mul(&convert, &mat_mul(&adjust.matrix(), &normalize))
+    }
+
     /// The column-major matrix taking sampled `(y, cb, cr, 1)`, each in `0.0..=1.0`, to
     /// non-linear RGBA in the source primaries.
     pub fn ycbcr_to_rgb(&self, depth: BitDepth) -> [[f32; 4]; 4] {
+        let (normalize, convert) = self.ycbcr_steps(depth);
+        mat_mul(&convert, &normalize)
+    }
+
+    /// From samples to normalized Y'CbCr (Y' in 0..=1, chroma in -0.5..=0.5), and from that to non-linear RGB, as
+    /// two column-major matrices.
+    fn ycbcr_steps(&self, depth: BitDepth) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
         let Self {
             matrix,
             range,
@@ -595,23 +699,116 @@ impl VideoColor {
         let cb_to_b = 2.0 * (1.0 - kb);
         let cb_to_g = -cb_to_b * kb / kg;
         let cr_to_g = -cr_to_r * kr / kg;
-        [
-            [y_scale, y_scale, y_scale, 0.0],
-            [0.0, cb_to_g * c_scale, cb_to_b * c_scale, 0.0],
-            [cr_to_r * c_scale, cr_to_g * c_scale, 0.0, 0.0],
-            [
-                y_offset + cr_to_r * c_offset,
-                y_offset + (cb_to_g + cr_to_g) * c_offset,
-                y_offset + cb_to_b * c_offset,
-                1.0,
-            ],
-        ]
+        let normalize = [
+            [y_scale, 0.0, 0.0, 0.0],
+            [0.0, c_scale, 0.0, 0.0],
+            [0.0, 0.0, c_scale, 0.0],
+            [y_offset, c_offset, c_offset, 1.0],
+        ];
+        let convert = [
+            [1.0, 1.0, 1.0, 0.0],
+            [0.0, cb_to_g, cb_to_b, 0.0],
+            [cr_to_r, cr_to_g, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        (normalize, convert)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decodes an 8-bit limited-range sample `(y, cb, cr)` (codes) with `adjust`.
+    fn adjusted_rgb(adjust: PictureAdjust, codes: [f32; 3]) -> [f32; 3] {
+        let m = VideoColor::BT709.ycbcr_to_rgb_adjusted(BitDepth::Eight, &adjust);
+        let v = [codes[0] / 255.0, codes[1] / 255.0, codes[2] / 255.0, 1.0];
+        let mut out = [0.0; 3];
+        for (row, o) in out.iter_mut().enumerate() {
+            *o = (0..4).map(|k| m[k][row] * v[k]).sum();
+        }
+        out
+    }
+
+    #[test]
+    fn picture_adjustments_act_as_vlcs_adjust_filter() {
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 2e-3);
+        // Mid grey is Y 125.5, chroma 128.
+        let grey = [125.5, 128.0, 128.0];
+        let red = [63.0, 102.0, 240.0];
+        assert!(close(adjusted_rgb(PictureAdjust::NONE, red), {
+            let m = VideoColor::BT709.ycbcr_to_rgb(BitDepth::Eight);
+            let v = [63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0, 1.0];
+            std::array::from_fn(|row| (0..4).map(|k| m[k][row] * v[k]).sum())
+        }));
+        let brighter = PictureAdjust {
+            brightness: 1.2,
+            ..PictureAdjust::NONE
+        };
+        assert!(
+            close(adjusted_rgb(brighter, grey), [0.7, 0.7, 0.7]),
+            "{:?}",
+            adjusted_rgb(brighter, grey)
+        );
+        // No contrast: everything is mid grey.
+        let flat = PictureAdjust {
+            contrast: 0.0,
+            ..PictureAdjust::NONE
+        };
+        assert!(close(
+            adjusted_rgb(flat, [235.0, 128.0, 128.0]),
+            [0.5, 0.5, 0.5]
+        ));
+        // No saturation: red's own luma, in grey.
+        let grey_red = adjusted_rgb(
+            PictureAdjust {
+                saturation: 0.0,
+                ..PictureAdjust::NONE
+            },
+            red,
+        );
+        assert!(
+            (grey_red[0] - grey_red[1]).abs() < 1e-4 && (grey_red[1] - grey_red[2]).abs() < 1e-4
+        );
+        // Hue turned half way: red's chroma reversed, towards cyan.
+        let turned = adjusted_rgb(
+            PictureAdjust {
+                hue: 180.0,
+                ..PictureAdjust::NONE
+            },
+            red,
+        );
+        assert!(turned[0] < turned[1] && turned[0] < turned[2], "{turned:?}");
+        // Gamma is the shader's exponent, the inverse of VLC's value; none leaves it at 1.
+        let surface = VideoSurface {
+            image: VideoImage::Cpu(CpuPlanes {
+                format: CpuFormat::Nv12,
+                size: size(DevicePixels(2), DevicePixels(2)),
+                y: vec![0; 4].into(),
+                cb_cr: vec![128; 2].into(),
+            }),
+            color: VideoColor::BT709,
+        };
+        assert_eq!(
+            surface.shader_color_with(&PictureAdjust::NONE),
+            surface.shader_color()
+        );
+        let lighter = PictureAdjust {
+            gamma: 2.0,
+            ..PictureAdjust::NONE
+        };
+        assert!((surface.shader_color_with(&lighter).gamma - 0.5).abs() < 1e-6);
+        assert_eq!(
+            PictureAdjust {
+                hue: f32::NAN,
+                gamma: 50.0,
+                ..PictureAdjust::NONE
+            }
+            .clamped()
+            .hue,
+            0.0
+        );
+    }
 
     /// Encodes RGB with the forward equations at each depth and checks the matrix decodes it back.
     #[test]

@@ -1444,8 +1444,13 @@ struct Surface {
     uint transfer;
     uint bt2020_primaries;
     uint packed_16_bit;
-    uint pad;
+    float gamma;
 };
+
+// The picture's gamma (PictureAdjust): the drawn RGB raised to it; 0 or less, or 1, leaves it.
+float3 apply_gamma(float3 rgb, float gamma) {
+    return gamma > 0.0 && gamma != 1.0 ? pow(saturate(rgb), gamma) : rgb;
+}
 
 struct SurfaceFragmentInput {
     nointerpolation uint surface_id: TEXCOORD0;
@@ -1567,5 +1572,5 @@ float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
     float2 cb_cr = t_cb_cr.Sample(s_sprite, input.texture_position).rg;
     float3 rgb = (surface.ycbcr_to_rgb_y * y + surface.ycbcr_to_rgb_cb * cb_cr.x
         + surface.ycbcr_to_rgb_cr * cb_cr.y + surface.ycbcr_to_rgb_offset).rgb;
-    return float4(video_to_display(rgb, surface), 1.0);
+    return float4(apply_gamma(video_to_display(rgb, surface), surface.gamma), 1.0);
 }

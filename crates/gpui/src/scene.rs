@@ -1222,6 +1222,15 @@ pub struct PaintSurface {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub surface: crate::VideoSurface,
+    /// How the picture is adjusted as it's drawn (brightness, contrast...).
+    pub adjust: crate::PictureAdjust,
+}
+
+impl PaintSurface {
+    /// What the surface shader needs for this frame, with its adjustment.
+    pub fn shader_color(&self) -> crate::SurfaceShaderColor {
+        self.surface.shader_color_with(&self.adjust)
+    }
 }
 
 impl From<PaintSurface> for Primitive {

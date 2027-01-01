@@ -965,8 +965,13 @@ struct SurfaceShaderColor {
   uint transfer;
   uint bt2020_primaries;
   uint packed_16_bit;
-  uint pad;
+  float gamma;
 };
+
+// The picture's gamma (PictureAdjust): the drawn RGB raised to it; 0 or less, or 1, leaves it.
+float3 apply_gamma(float3 rgb, float gamma) {
+  return gamma > 0.0 && gamma != 1.0 ? pow(clamp(rgb, 0.0, 1.0), float3(gamma)) : rgb;
+}
 
 constant uint TRANSFER_SDR = 0;
 constant uint TRANSFER_PQ = 1;
@@ -1057,7 +1062,7 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
   float4 rgb = color.ycbcr_to_rgb * ycbcr;
-  return float4(video_to_display(rgb.rgb, color), 1.0);
+  return float4(apply_gamma(video_to_display(rgb.rgb, color), color.gamma), 1.0);
 }
 
 struct NativeViewVertexOutput {

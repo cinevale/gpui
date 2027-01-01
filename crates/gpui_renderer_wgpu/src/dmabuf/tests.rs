@@ -239,6 +239,7 @@ fn scene_of(image: VideoImage, color: VideoColor) -> (Scene, Size<DevicePixels>)
         bounds,
         content_mask: ContentMask { bounds },
         surface,
+        adjust: Default::default(),
     });
     scene.finish();
     (scene, size)

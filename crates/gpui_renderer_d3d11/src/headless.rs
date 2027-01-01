@@ -442,6 +442,7 @@ mod tests {
                     image: VideoImage::Cpu(planes),
                     color,
                 },
+                adjust: Default::default(),
             });
             scene.finish();
             let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;

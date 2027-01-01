@@ -1546,7 +1546,15 @@ struct SurfaceParams {
     transfer: u32,
     bt2020_primaries: u32,
     packed_16_bit: u32,
-    pad: u32,
+    gamma: f32,
+}
+
+// The picture's gamma (PictureAdjust): the drawn RGB raised to it; 0 or less, or 1, leaves it.
+fn apply_gamma(rgb: vec3<f32>, gamma: f32) -> vec3<f32> {
+    if (gamma > 0.0 && gamma != 1.0) {
+        return pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(gamma));
+    }
+    return rgb;
 }
 
 const TRANSFER_SDR: u32 = 0u;
@@ -1674,5 +1682,5 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
     }
 
     let rgb = surface_locals.ycbcr_to_rgb * y_cb_cr;
-    return vec4<f32>(video_to_display(rgb.rgb), 1.0);
+    return vec4<f32>(apply_gamma(video_to_display(rgb.rgb), surface_locals.gamma), 1.0);
 }

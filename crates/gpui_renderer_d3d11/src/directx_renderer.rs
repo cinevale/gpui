@@ -1387,7 +1387,7 @@ struct SurfaceInstance {
     transfer: u32,
     bt2020_primaries: u32,
     packed_16_bit: u32,
-    _pad: u32,
+    gamma: f32,
 }
 
 impl SurfaceInstance {
@@ -1397,8 +1397,8 @@ impl SurfaceInstance {
             transfer,
             bt2020_primaries,
             packed_16_bit,
-            _pad,
-        } = surface.surface.shader_color();
+            gamma,
+        } = surface.shader_color();
         Self {
             bounds: surface.bounds,
             content_mask: surface.content_mask.bounds,
@@ -1407,7 +1407,7 @@ impl SurfaceInstance {
             bt2020_primaries,
             // P010 is uploaded as native 16-bit textures here, so there is nothing to recombine.
             packed_16_bit,
-            _pad: 0,
+            gamma,
         }
     }
 }
