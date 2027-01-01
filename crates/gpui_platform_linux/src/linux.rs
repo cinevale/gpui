@@ -1,5 +1,7 @@
 mod dispatcher;
 mod display_connection;
+#[cfg(feature = "global-menu")]
+mod global_menu;
 mod keyboard;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]

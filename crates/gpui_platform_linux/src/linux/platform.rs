@@ -70,6 +70,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
     pub(crate) displays_changed: Option<Box<dyn FnMut()>>,
+    pub(crate) app_menu_action: Option<Box<dyn FnMut(&dyn gpui::Action)>>,
 }
 
 /// A system power change, forwarded from D-Bus to the client's event loop.
@@ -82,6 +83,9 @@ pub(crate) enum SystemPowerEvent {
     Sleep,
     Wake,
     ModeChanged(PowerMode),
+    /// An item of the global menu bar was clicked (its dbusmenu id).
+    #[cfg(feature = "global-menu")]
+    MenuItem(i32),
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
@@ -112,6 +116,9 @@ pub(crate) struct LinuxCommon {
     power_mode: PowerMode,
     #[cfg(any(feature = "wayland", feature = "x11"))]
     power_mode_listener: Option<Task<()>>,
+    /// The menus in the desktop's global menu bar.
+    #[cfg(feature = "global-menu")]
+    pub(crate) global_menu: crate::linux::global_menu::GlobalMenu,
     /// Runs after each foreground runnable registered by [`LinuxCommon::register_sources`].
     ///
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
@@ -160,6 +167,8 @@ impl LinuxCommon {
             power_mode: PowerMode::Unknown,
             #[cfg(any(feature = "wayland", feature = "x11"))]
             power_mode_listener: None,
+            #[cfg(feature = "global-menu")]
+            global_menu: Default::default(),
             after_runnable: None,
         };
 
@@ -227,6 +236,20 @@ impl LinuxCommon {
     /// Runs the app's power callback, without `common` borrowed, since the callback
     /// can call back into the platform.
     fn handle_system_power_event(common: &RefCell<Self>, event: SystemPowerEvent) {
+        #[cfg(feature = "global-menu")]
+        if let SystemPowerEvent::MenuItem(id) = event {
+            // Without `common` borrowed: the action can call back into the platform.
+            let action = common.borrow().global_menu.action(id);
+            let callback = common.borrow_mut().callbacks.app_menu_action.take();
+            if let (Some(action), Some(mut callback)) = (action, callback) {
+                callback(action.as_ref());
+                let mut common = common.borrow_mut();
+                if common.callbacks.app_menu_action.is_none() {
+                    common.callbacks.app_menu_action = Some(callback);
+                }
+            }
+            return;
+        }
         if let SystemPowerEvent::ModeChanged(mode) = event {
             let mut common = common.borrow_mut();
             if common.power_mode == mode {
@@ -242,6 +265,9 @@ impl LinuxCommon {
                 SystemPowerEvent::Sleep => &mut callbacks.system_sleep,
                 SystemPowerEvent::Wake => &mut callbacks.system_wake,
                 SystemPowerEvent::ModeChanged(_) => &mut callbacks.power_mode_change,
+                // Handled (and returned) before this: not a callback slot of its own.
+                #[cfg(feature = "global-menu")]
+                SystemPowerEvent::MenuItem(_) => &mut callbacks.displays_changed,
             }
         }
         let callback = slot(&mut common.borrow_mut().callbacks, event).take();
@@ -607,6 +633,21 @@ impl Platform for LinuxPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         self.connection.borrow().keyboard_layout()
+    }
+
+    #[cfg(feature = "global-menu")]
+    fn install_menus(&self, menus: &[gpui::Menu], keymap: &gpui::Keymap) {
+        self.with_common(|common| {
+            let executor = common.foreground_executor.background_executor();
+            let clicks = common.power_sender.clone();
+            common
+                .global_menu
+                .install(menus, keymap, &executor, &clicks);
+        });
+    }
+
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn gpui::Action)>) {
+        self.with_common(|common| common.callbacks.app_menu_action = Some(callback));
     }
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {

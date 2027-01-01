@@ -1751,6 +1751,12 @@ impl X11Client {
         )
         .log_err();
         xcb_flush(&state.xcb_connection);
+        #[cfg(feature = "global-menu")]
+        {
+            let common = state.common.borrow();
+            let executor = common.foreground_executor.background_executor();
+            common.global_menu.register_x11_window(x_window, &executor);
+        }
 
         let window_ref = WindowRef {
             window: window.0.clone(),

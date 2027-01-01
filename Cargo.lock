@@ -2385,6 +2385,7 @@ dependencies = [
  "open",
  "parking_lot 0.13.0",
  "raw-window-handle",
+ "serde",
  "smallvec",
  "url",
  "uuid",
@@ -2397,6 +2398,7 @@ dependencies = [
  "x11rb",
  "xkbcommon",
  "zed-xim",
+ "zvariant",
 ]
 
 [[package]]

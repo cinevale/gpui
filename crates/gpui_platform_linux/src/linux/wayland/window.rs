@@ -109,6 +109,10 @@ pub(super) struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub(super) surface: wl_surface::WlSurface,
+    /// Tells KDE where this window's global menu is served (released with the window).
+    #[cfg(feature = "global-menu")]
+    appmenu:
+        Option<wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu>,
     title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
@@ -665,10 +669,21 @@ impl WaylandWindowState {
             .and(options.titlebar)
             .and_then(|titlebar| titlebar.title)
             .unwrap_or_default();
+        #[cfg(feature = "global-menu")]
+        let appmenu = globals.kde_appmenu_manager.as_ref().map(|manager| {
+            let appmenu = manager.create(&surface, &globals.qh, ());
+            appmenu.set_address(
+                crate::linux::global_menu::service_name(),
+                crate::linux::global_menu::MENU_PATH.to_owned(),
+            );
+            appmenu
+        });
         Ok(Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
+            #[cfg(feature = "global-menu")]
+            appmenu,
             surface,
             title: title.to_string(),
             app_id: options.app_id,
@@ -811,6 +826,12 @@ impl Drop for WaylandWindow {
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
             blur.release();
+        }
+
+        // The global menu's announcement goes before the surface it's for.
+        #[cfg(feature = "global-menu")]
+        if let Some(appmenu) = state.appmenu.take() {
+            appmenu.release();
         }
 
         // Destroy background effects, this has no dependencies.
