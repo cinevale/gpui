@@ -167,20 +167,36 @@ unsafe fn build_classes() {
 
 pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
 
-/// Per-surface action table for AppKit menu items.
+/// Per-surface action tables for AppKit menu items.
 ///
-/// AppKit identifies a fired or validated `NSMenuItem` only by its integer tag.
-/// Keeping one append-only `Vec` retains every boxed `Action` from replaced
-/// menus for the lifetime of the process, which grows without bound for apps
-/// that rebuild menus as UI state changes.
+/// AppKit identifies a fired or validated `NSMenuItem` only by its integer tag. Keeping one append-only `Vec`
+/// retains every boxed `Action` from replaced menus for the lifetime of the process, which grows without bound for
+/// apps that rebuild menus as UI state changes.
 ///
-/// The main menu bar and the Dock menu keep separate tables so rebuilding one
-/// surface drops only its replaced actions and never re-points live items on
-/// the other surface at unrelated indices.
+/// A tag names its rebuild (a generation) as well as its index: a menu the user has open while the app rebuilds its
+/// menus (after a state change) keeps the old items on screen, and a click on one must run that item's action, not
+/// whatever sits at its index in the new table. So each surface keeps its current table and the one before, and a
+/// tag from an older rebuild runs nothing.
+///
+/// The main menu bar and the Dock menu keep separate tables so rebuilding one surface drops only its replaced
+/// actions and never re-points live items on the other surface.
 #[derive(Default)]
 struct MenuActions {
-    main: Vec<(Box<dyn Action>, bool)>,
-    dock: Vec<(Box<dyn Action>, bool)>,
+    main: SurfaceActions,
+    dock: SurfaceActions,
+}
+
+/// One surface's table for its current menus, and the one for the menus they replaced.
+#[derive(Default)]
+struct SurfaceActions {
+    current: ActionTable,
+    previous: ActionTable,
+}
+
+#[derive(Default)]
+struct ActionTable {
+    generation: NSInteger,
+    actions: Vec<(Box<dyn Action>, bool)>,
 }
 
 #[derive(Copy, Clone)]
@@ -192,39 +208,62 @@ enum MenuSurface {
 // Keep both ranges away from the default zero tag and AppKit's own window menu entries.
 const MAIN_TAG_BASE: NSInteger = 1 << 32;
 const DOCK_TAG_BASE: NSInteger = 2 << 32;
+// Within a surface's range: 2^11 generations (wrapping) of up to 2^20 items each.
+const ITEMS_PER_GENERATION: NSInteger = 1 << 20;
+const GENERATIONS: NSInteger = 1 << 11;
 
 impl MenuActions {
-    fn table(&mut self, surface: MenuSurface) -> &mut Vec<(Box<dyn Action>, bool)> {
+    fn surface(&mut self, surface: MenuSurface) -> &mut SurfaceActions {
         match surface {
             MenuSurface::Main => &mut self.main,
             MenuSurface::Dock => &mut self.dock,
         }
     }
 
+    /// Starts a new table for `surface`'s menus; the replaced one is kept for items still on screen.
     fn replace(&mut self, surface: MenuSurface) {
-        self.table(surface).clear();
+        let tables = self.surface(surface);
+        let generation = (tables.current.generation + 1) % GENERATIONS;
+        tables.previous = std::mem::replace(
+            &mut tables.current,
+            ActionTable {
+                generation,
+                actions: Vec::new(),
+            },
+        );
     }
 
+    /// Adds an item's action to `surface`'s current table and returns its tag (0, which runs nothing, past
+    /// [`ITEMS_PER_GENERATION`] items).
     fn push(&mut self, surface: MenuSurface, action: Box<dyn Action>, disabled: bool) -> NSInteger {
-        let table = self.table(surface);
-        let index = table.len() as NSInteger;
-        table.push((action, disabled));
-        match surface {
-            MenuSurface::Main => MAIN_TAG_BASE + index,
-            MenuSurface::Dock => DOCK_TAG_BASE + index,
+        let table = &mut self.surface(surface).current;
+        let index = table.actions.len() as NSInteger;
+        if index >= ITEMS_PER_GENERATION {
+            return 0;
         }
+        table.actions.push((action, disabled));
+        let base = match surface {
+            MenuSurface::Main => MAIN_TAG_BASE,
+            MenuSurface::Dock => DOCK_TAG_BASE,
+        };
+        base + table.generation * ITEMS_PER_GENERATION + index
     }
 
+    /// The action behind `tag`, from the table of the rebuild it was made in; `None` for a tag from an older one.
     fn get(&self, tag: NSInteger) -> Option<&(Box<dyn Action>, bool)> {
-        if tag < MAIN_TAG_BASE {
-            return None;
-        }
-        let (table, index) = if tag >= DOCK_TAG_BASE {
-            (&self.dock, tag - DOCK_TAG_BASE)
-        } else {
-            (&self.main, tag - MAIN_TAG_BASE)
-        };
-        table.get(index as usize)
+        let (tables, offset) =
+            if tag >= DOCK_TAG_BASE + GENERATIONS * ITEMS_PER_GENERATION || tag < MAIN_TAG_BASE {
+                return None;
+            } else if tag >= DOCK_TAG_BASE {
+                (&self.dock, tag - DOCK_TAG_BASE)
+            } else {
+                (&self.main, tag - MAIN_TAG_BASE)
+            };
+        let (generation, index) = (offset / ITEMS_PER_GENERATION, offset % ITEMS_PER_GENERATION);
+        [&tables.current, &tables.previous]
+            .into_iter()
+            .find(|table| table.generation == generation)
+            .and_then(|table| table.actions.get(index as usize))
     }
 }
 
@@ -1758,7 +1797,7 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod menu_action_tests {
-    use super::{DOCK_TAG_BASE, MenuActions, MenuSurface};
+    use super::{DOCK_TAG_BASE, GENERATIONS, MenuActions, MenuSurface};
     use gpui::{Action, actions};
     use objc2_foundation::NSInteger;
 
@@ -1777,7 +1816,9 @@ mod menu_action_tests {
             actions.replace(MenuSurface::Main);
             push_many(&mut actions, MenuSurface::Main, 131);
         }
-        assert_eq!(actions.main.len(), 131);
+        // The current menus' table and the one they replaced, nothing older.
+        assert_eq!(actions.main.current.actions.len(), 131);
+        assert_eq!(actions.main.previous.actions.len(), 131);
     }
 
     #[test]
@@ -1823,5 +1864,57 @@ mod menu_action_tests {
         assert!(actions.get(9).is_none());
         assert!(actions.get(DOCK_TAG_BASE).is_none());
         assert!(actions.get(-1).is_none());
+    }
+
+    fn name(actions: &MenuActions, tag: NSInteger) -> Option<&'static str> {
+        actions.get(tag).map(|(action, _)| action.name())
+    }
+
+    /// Regression: a tag was only an index, so an item still on screen when the menus were rebuilt (a menu open
+    /// while the app's state changed) ran whatever the new menus had at its index.
+    #[test]
+    fn an_item_from_the_menus_before_a_rebuild_runs_its_own_action() {
+        let mut actions = MenuActions::default();
+        actions.replace(MenuSurface::Main);
+        let first = actions.push(MenuSurface::Main, First.boxed_clone(), false);
+        let second = actions.push(MenuSurface::Main, Second.boxed_clone(), false);
+        // Rebuilt with the items in another order.
+        actions.replace(MenuSurface::Main);
+        let third = actions.push(MenuSurface::Main, Third.boxed_clone(), false);
+        let new_first = actions.push(MenuSurface::Main, First.boxed_clone(), false);
+        assert_eq!(
+            name(&actions, second),
+            Some("test_only::Second"),
+            "the old item, not Third"
+        );
+        assert_eq!(name(&actions, first), Some("test_only::First"));
+        assert_eq!(name(&actions, third), Some("test_only::Third"));
+        assert_eq!(name(&actions, new_first), Some("test_only::First"));
+        // Two rebuilds on, the oldest items run nothing rather than something else.
+        actions.replace(MenuSurface::Main);
+        actions.push(MenuSurface::Main, Second.boxed_clone(), false);
+        assert_eq!(name(&actions, first), None);
+        assert_eq!(name(&actions, third), Some("test_only::Third"));
+    }
+
+    #[test]
+    fn the_dock_and_the_menu_bar_keep_their_own_tables_and_odd_tags_run_nothing() {
+        let mut actions = MenuActions::default();
+        let bar = actions.push(MenuSurface::Main, First.boxed_clone(), false);
+        let dock = actions.push(MenuSurface::Dock, Second.boxed_clone(), false);
+        actions.replace(MenuSurface::Dock);
+        actions.replace(MenuSurface::Dock);
+        assert_eq!(name(&actions, bar), Some("test_only::First"));
+        assert_eq!(name(&actions, dock), None);
+        assert_eq!(name(&actions, 0), None);
+        assert_eq!(name(&actions, 7), None);
+        assert_eq!(name(&actions, NSInteger::MAX), None);
+        // Generations wrap without reaching into the dock's range.
+        for _ in 0..GENERATIONS + 3 {
+            actions.replace(MenuSurface::Main);
+        }
+        let late = actions.push(MenuSurface::Main, Third.boxed_clone(), false);
+        assert!(late < DOCK_TAG_BASE);
+        assert_eq!(name(&actions, late), Some("test_only::Third"));
     }
 }
