@@ -77,6 +77,8 @@ impl VideoSurface {
             let adjust = adjust.clamped();
             color.ycbcr_to_rgb = self.color.ycbcr_to_rgb_adjusted(self.bit_depth(), &adjust);
             color.gamma = 1.0 / adjust.gamma;
+            color.sharpen = adjust.sharpen;
+            color.transform = adjust.transform.code();
         }
         color
     }
@@ -99,6 +101,9 @@ impl VideoSurface {
             bt2020_primaries: (primaries == ColorPrimaries::Bt2020) as u32,
             packed_16_bit: 0,
             gamma: 1.0,
+            sharpen: 0.0,
+            transform: PictureTransform::None.code(),
+            padding: [0; 2],
         }
     }
 }
@@ -120,11 +125,68 @@ pub struct SurfaceShaderColor {
     /// The exponent the display RGB is raised to ([`PictureAdjust::gamma`]'s inverse); 1 leaves it, and shaders
     /// take 0 or less as 1.
     pub gamma: f32,
+    /// [`PictureAdjust::sharpen`]: how much of the luma's 3x3 high-pass is added; 0 leaves it.
+    pub sharpen: f32,
+    /// [`PictureTransform::code`]: how the picture is turned or flipped as it's sampled.
+    pub transform: u32,
+    /// Keeps the size a multiple of 16 bytes, as the shaders' structs are.
+    pub padding: [u32; 2],
 }
 
-/// VLC's Adjust Image: brightness, contrast, saturation, hue and gamma, applied as the frame is drawn (on the GPU,
-/// with no copy). Brightness, contrast, saturation and hue act on Y'CbCr as VLC's `adjust` filter does and are
-/// folded into the conversion matrix; gamma raises the drawn RGB.
+// The Metal, HLSL and WGSL structs are this size (Metal rounds a struct holding a float4x4 up to 16 bytes).
+const _: () = assert!(std::mem::size_of::<SurfaceShaderColor>() == 96);
+
+/// VLC's Transform: the picture turned or flipped as it's drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PictureTransform {
+    /// As decoded.
+    #[default]
+    None,
+    /// Turned a quarter clockwise.
+    Rotate90,
+    /// Upside down.
+    Rotate180,
+    /// Turned a quarter anticlockwise.
+    Rotate270,
+    /// Mirrored left to right.
+    FlipHorizontal,
+    /// Mirrored top to bottom.
+    FlipVertical,
+    /// Mirrored across the diagonal from the top left.
+    Transpose,
+    /// Mirrored across the diagonal from the top right.
+    AntiTranspose,
+}
+
+impl PictureTransform {
+    /// Whether the drawn picture's width is the frame's height (a quarter turn or a diagonal mirror): what fits it to
+    /// a space swaps the frame's sides.
+    pub fn swaps_sides(self) -> bool {
+        matches!(
+            self,
+            Self::Rotate90 | Self::Rotate270 | Self::Transpose | Self::AntiTranspose
+        )
+    }
+
+    /// The number the shaders know it by.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Rotate90 => 1,
+            Self::Rotate180 => 2,
+            Self::Rotate270 => 3,
+            Self::FlipHorizontal => 4,
+            Self::FlipVertical => 5,
+            Self::Transpose => 6,
+            Self::AntiTranspose => 7,
+        }
+    }
+}
+
+/// VLC's Adjust Image: brightness, contrast, saturation, hue and gamma, and two of its video effects, Sharpen and
+/// Transform, applied as the frame is drawn (on the GPU, with no copy). Brightness, contrast, saturation and hue act
+/// on Y'CbCr as VLC's `adjust` filter does and are folded into the conversion matrix; gamma raises the drawn RGB;
+/// sharpen adds the luma's high-pass as VLC's `sharpen` does; the transform changes where the frame is sampled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PictureAdjust {
     /// 0 to 2; 1 leaves it. Adds `brightness - 1` to luma.
@@ -137,6 +199,10 @@ pub struct PictureAdjust {
     pub hue: f32,
     /// 0.01 to 10; 1 leaves it. Above 1 lightens the middle tones.
     pub gamma: f32,
+    /// VLC's sharpen sigma, 0 to 2; 0 leaves it.
+    pub sharpen: f32,
+    /// Turned or flipped.
+    pub transform: PictureTransform,
 }
 
 impl PictureAdjust {
@@ -147,6 +213,8 @@ impl PictureAdjust {
         saturation: 1.0,
         hue: 0.0,
         gamma: 1.0,
+        sharpen: 0.0,
+        transform: PictureTransform::None,
     };
 
     /// Whether it changes nothing.
@@ -165,6 +233,8 @@ impl PictureAdjust {
             saturation: fit(self.saturation, 0.0, 3.0, 1.0),
             hue: fit(self.hue, -180.0, 180.0, 0.0),
             gamma: fit(self.gamma, 0.01, 10.0, 1.0),
+            sharpen: fit(self.sharpen, 0.0, 2.0, 0.0),
+            transform: self.transform,
         }
     }
 
@@ -808,6 +878,19 @@ mod tests {
             .hue,
             0.0
         );
+        // Sharpen within VLC's range; the transform reaches the shader as its number.
+        let effects = PictureAdjust {
+            sharpen: 5.0,
+            transform: PictureTransform::Rotate90,
+            ..PictureAdjust::NONE
+        };
+        let color = surface.shader_color_with(&effects);
+        assert_eq!((color.sharpen, color.transform), (2.0, 1));
+        let nan = PictureAdjust {
+            sharpen: f32::NAN,
+            ..PictureAdjust::NONE
+        };
+        assert_eq!(nan.clamped().sharpen, 0.0);
     }
 
     /// Encodes RGB with the forward equations at each depth and checks the matrix decodes it back.

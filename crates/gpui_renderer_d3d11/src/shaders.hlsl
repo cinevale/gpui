@@ -1445,11 +1445,28 @@ struct Surface {
     uint bt2020_primaries;
     uint packed_16_bit;
     float gamma;
+    float sharpen;
+    uint transform;
+    uint2 padding;
 };
 
 // The picture's gamma (PictureAdjust): the drawn RGB raised to it; 0 or less, or 1, leaves it.
 float3 apply_gamma(float3 rgb, float gamma) {
     return gamma > 0.0 && gamma != 1.0 ? pow(saturate(rgb), gamma) : rgb;
+}
+
+// Where the frame is sampled for a drawn position, turned or flipped (PictureTransform::code).
+float2 transform_position(float2 p, uint transform) {
+    switch (transform) {
+        case 1u: return float2(p.y, 1.0 - p.x);    // a quarter clockwise
+        case 2u: return 1.0 - p;                   // upside down
+        case 3u: return float2(1.0 - p.y, p.x);    // a quarter anticlockwise
+        case 4u: return float2(1.0 - p.x, p.y);    // mirrored left to right
+        case 5u: return float2(p.x, 1.0 - p.y);    // mirrored top to bottom
+        case 6u: return p.yx;                      // transposed
+        case 7u: return 1.0 - p.yx;                // anti-transposed
+        default: return p;
+    }
 }
 
 struct SurfaceFragmentInput {
@@ -1568,8 +1585,23 @@ SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_i
 
 float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
     Surface surface = surfaces[input.surface_id];
-    float y = t_sprite.Sample(s_sprite, input.texture_position).r;
-    float2 cb_cr = t_cb_cr.Sample(s_sprite, input.texture_position).rg;
+    float2 position = transform_position(input.texture_position, surface.transform);
+    float y = t_sprite.Sample(s_sprite, position).r;
+    if (surface.sharpen > 0.0) {
+        // VLC's sharpen: the luma plus sigma times its 3x3 high-pass (8x the sample less its 8 neighbours).
+        uint width, height;
+        t_sprite.GetDimensions(width, height);
+        float2 texel = 1.0 / float2(width, height);
+        float around = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                // Level 0 (video has no mips): no gradients, which fxc refuses in a branch it takes as divergent.
+                around += t_sprite.SampleLevel(s_sprite, position + float2(dx, dy) * texel, 0).r;
+            }
+        }
+        y = saturate(y + surface.sharpen * (9.0 * y - around));
+    }
+    float2 cb_cr = t_cb_cr.Sample(s_sprite, position).rg;
     float3 rgb = (surface.ycbcr_to_rgb_y * y + surface.ycbcr_to_rgb_cb * cb_cr.x
         + surface.ycbcr_to_rgb_cr * cb_cr.y + surface.ycbcr_to_rgb_offset).rgb;
     return float4(apply_gamma(video_to_display(rgb, surface), surface.gamma), 1.0);

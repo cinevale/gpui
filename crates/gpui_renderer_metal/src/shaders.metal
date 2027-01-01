@@ -966,11 +966,28 @@ struct SurfaceShaderColor {
   uint bt2020_primaries;
   uint packed_16_bit;
   float gamma;
+  float sharpen;
+  uint transform;
+  uint2 padding;
 };
 
 // The picture's gamma (PictureAdjust): the drawn RGB raised to it; 0 or less, or 1, leaves it.
 float3 apply_gamma(float3 rgb, float gamma) {
   return gamma > 0.0 && gamma != 1.0 ? pow(clamp(rgb, 0.0, 1.0), float3(gamma)) : rgb;
+}
+
+// Where the frame is sampled for a drawn position, turned or flipped (PictureTransform::code).
+float2 transform_position(float2 p, uint transform) {
+  switch (transform) {
+    case 1: return float2(p.y, 1.0 - p.x);       // a quarter clockwise
+    case 2: return 1.0 - p;                      // upside down
+    case 3: return float2(1.0 - p.y, p.x);       // a quarter anticlockwise
+    case 4: return float2(1.0 - p.x, p.y);       // mirrored left to right
+    case 5: return float2(p.x, 1.0 - p.y);       // mirrored top to bottom
+    case 6: return p.yx;                         // transposed
+    case 7: return 1.0 - p.yx;                   // anti-transposed
+    default: return p;
+  }
 }
 
 constant uint TRANSFER_SDR = 0;
@@ -1057,9 +1074,20 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                                  constant SurfaceShaderColor &color
                                  [[buffer(SurfaceInputIndex_Color)]]) {
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
-  float4 ycbcr = float4(
-      y_texture.sample(texture_sampler, input.texture_position).r,
-      cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
+  float2 position = transform_position(input.texture_position, color.transform);
+  float y = y_texture.sample(texture_sampler, position).r;
+  if (color.sharpen > 0.0) {
+    // VLC's sharpen: the luma plus sigma times its 3x3 high-pass (8x the sample less its 8 neighbours).
+    float2 texel = 1.0 / float2(y_texture.get_width(), y_texture.get_height());
+    float around = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        around += y_texture.sample(texture_sampler, position + float2(dx, dy) * texel, level(0)).r;
+      }
+    }
+    y = clamp(y + color.sharpen * (9.0 * y - around), 0.0, 1.0);
+  }
+  float4 ycbcr = float4(y, cb_cr_texture.sample(texture_sampler, position).rg, 1.0);
 
   float4 rgb = color.ycbcr_to_rgb * ycbcr;
   return float4(apply_gamma(video_to_display(rgb.rgb, color), color.gamma), 1.0);

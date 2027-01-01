@@ -105,6 +105,9 @@ struct SurfaceParams {
     bt2020_primaries: u32,
     packed_16_bit: u32,
     gamma: f32,
+    sharpen: f32,
+    transform: u32,
+    padding: [u32; 2],
 }
 
 #[repr(C)]
@@ -2041,6 +2044,9 @@ impl WgpuRendererCore {
             bt2020_primaries,
             packed_16_bit: _,
             gamma,
+            sharpen,
+            transform,
+            padding,
         } = surface.shader_color();
         let params = SurfaceParams {
             bounds: surface.bounds.into(),
@@ -2050,6 +2056,9 @@ impl WgpuRendererCore {
             bt2020_primaries,
             packed_16_bit: packed_16_bit as u32,
             gamma,
+            sharpen,
+            transform,
+            padding,
         };
         queue.write_buffer(&target.params, 0, bytemuck::bytes_of(&params));
     }

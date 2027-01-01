@@ -2248,6 +2248,15 @@ mod tests {
         surface: VideoSurface,
         adjust: gpui::PictureAdjust,
     ) -> [u8; 4] {
+        render_adjusted_pixels(renderer, surface, adjust)[0]
+    }
+
+    /// Every pixel of the 16x16 target, row by row, as RGBA, the picture adjusted.
+    fn render_adjusted_pixels(
+        renderer: &mut MetalRenderer,
+        surface: VideoSurface,
+        adjust: gpui::PictureAdjust,
+    ) -> Vec<[u8; 4]> {
         let bounds = Bounds {
             origin: Point::default(),
             size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
@@ -2264,8 +2273,115 @@ mod tests {
         let image = renderer
             .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
             .unwrap();
-        let [blue, green, red, alpha] = image.pixels()[0];
-        [red, green, blue, alpha]
+        image
+            .pixels()
+            .iter()
+            .map(|&[blue, green, red, alpha]| [red, green, blue, alpha])
+            .collect()
+    }
+
+    /// A 16x16 full-range BT.709 frame of neutral chroma whose luma at (x, y) is `luma(x, y)`: drawn, its grey is
+    /// the luma.
+    fn luma_frame(luma: impl Fn(usize, usize) -> u8) -> VideoSurface {
+        let y: Vec<u8> = (0..16 * 16).map(|i| luma(i % 16, i / 16)).collect();
+        VideoSurface {
+            image: VideoImage::Cpu(
+                CpuPlanes::new(
+                    CpuFormat::Nv12,
+                    size(DevicePixels(16), DevicePixels(16)),
+                    y.into(),
+                    vec![128u8; 8 * 8 * 2].into(),
+                )
+                .unwrap(),
+            ),
+            color: VideoColor {
+                range: YCbCrRange::Full,
+                ..VideoColor::BT709
+            },
+        }
+    }
+
+    /// VLC's Transform: a bright strip in the frame's top left (4 wide, 8 tall) lands where each of the eight turns
+    /// and flips puts it, and nowhere else (each place is lit by one of them only).
+    #[test]
+    fn a_transform_turns_or_flips_the_drawn_picture() {
+        use gpui::PictureTransform as T;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let places = [
+            (T::None, (1, 6)),
+            (T::Rotate90, (10, 1)),
+            (T::Rotate180, (14, 10)),
+            (T::Rotate270, (6, 14)),
+            (T::FlipHorizontal, (14, 6)),
+            (T::FlipVertical, (1, 10)),
+            (T::Transpose, (6, 1)),
+            (T::AntiTranspose, (10, 14)),
+        ];
+        for (transform, lit) in places {
+            let pixels = render_adjusted_pixels(
+                &mut renderer,
+                luma_frame(|x, y| if x < 4 && y < 8 { 235 } else { 20 }),
+                gpui::PictureAdjust {
+                    transform,
+                    ..gpui::PictureAdjust::NONE
+                },
+            );
+            for (_, (x, y)) in places {
+                let grey = pixels[y * 16 + x][0];
+                if (x, y) == lit {
+                    assert!(
+                        grey > 200,
+                        "{transform:?}: ({x}, {y}) should be lit, is {grey}"
+                    );
+                } else {
+                    assert!(
+                        grey < 60,
+                        "{transform:?}: ({x}, {y}) should be dark, is {grey}"
+                    );
+                }
+            }
+        }
+        assert!(T::Rotate90.swaps_sides() && T::Transpose.swaps_sides());
+        assert!(!T::Rotate180.swaps_sides() && !T::FlipHorizontal.swaps_sides());
+    }
+
+    /// VLC's Sharpen: an edge gets darker on its dark side and lighter on its light side by sigma times the
+    /// difference across it (three of the eight neighbours differ), and flat parts stay as they are.
+    #[test]
+    fn sharpen_steepens_an_edge_and_leaves_flat_parts() {
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let edge = || luma_frame(|x, _| if x < 8 { 100 } else { 156 });
+        let none = gpui::PictureAdjust::NONE;
+        let plain = render_adjusted_pixels(&mut renderer, edge(), none);
+        let sharp = render_adjusted_pixels(
+            &mut renderer,
+            edge(),
+            gpui::PictureAdjust {
+                sharpen: 0.2,
+                ..none
+            },
+        );
+        let at = |pixels: &[[u8; 4]], x: usize| i32::from(pixels[8 * 16 + x][0]);
+        // 0.2 * 3 * 56 = 33.6 codes each side.
+        assert!(
+            (at(&plain, 7) - at(&sharp, 7) - 34).abs() <= 3,
+            "{} {}",
+            at(&plain, 7),
+            at(&sharp, 7)
+        );
+        assert!(
+            (at(&sharp, 8) - at(&plain, 8) - 34).abs() <= 3,
+            "{} {}",
+            at(&plain, 8),
+            at(&sharp, 8)
+        );
+        for x in [2, 13] {
+            assert!((at(&sharp, x) - at(&plain, x)).abs() <= 1, "flat at {x}");
+        }
     }
 
     /// The picture's adjustments reach the drawn pixels: brightness, saturation (to grey) and gamma, on the GPU.

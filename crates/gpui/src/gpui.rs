@@ -342,8 +342,9 @@ pub use text_system::{
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
 pub use video::{
-    BitDepth, ColorPrimaries, CpuFormat, CpuPlanes, PictureAdjust, SurfaceShaderColor,
-    TransferFunction, VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
+    BitDepth, ColorPrimaries, CpuFormat, CpuPlanes, PictureAdjust, PictureTransform,
+    SurfaceShaderColor, TransferFunction, VideoColor, VideoImage, VideoSurface, YCbCrMatrix,
+    YCbCrRange,
 };
 #[cfg(target_os = "linux")]
 pub use video::{DmaBufImage, DmaBufPlane};

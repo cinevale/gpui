@@ -1547,6 +1547,23 @@ struct SurfaceParams {
     bt2020_primaries: u32,
     packed_16_bit: u32,
     gamma: f32,
+    sharpen: f32,
+    transform: u32,
+    padding: vec2<u32>,
+}
+
+// Where the frame is sampled for a drawn position, turned or flipped (PictureTransform::code).
+fn transform_position(p: vec2<f32>, transform: u32) -> vec2<f32> {
+    switch (transform) {
+        case 1u: { return vec2<f32>(p.y, 1.0 - p.x); }  // a quarter clockwise
+        case 2u: { return vec2<f32>(1.0) - p; }         // upside down
+        case 3u: { return vec2<f32>(1.0 - p.y, p.x); }  // a quarter anticlockwise
+        case 4u: { return vec2<f32>(1.0 - p.x, p.y); }  // mirrored left to right
+        case 5u: { return vec2<f32>(p.x, 1.0 - p.y); }  // mirrored top to bottom
+        case 6u: { return p.yx; }                       // transposed
+        case 7u: { return vec2<f32>(1.0) - p.yx; }      // anti-transposed
+        default: { return p; }
+    }
 }
 
 // The picture's gamma (PictureAdjust): the drawn RGB raised to it; 0 or less, or 1, leaves it.
@@ -1666,16 +1683,37 @@ fn vs_surface(@builtin(vertex_index) vertex_id: u32) -> SurfaceVarying {
     return out;
 }
 
+// The luma at `position`: 16-bit samples uploaded as (low, high) bytes are recombined (filtering is linear, so
+// filtered bytes recombine into the filtered value).
+fn surface_luma(position: vec2<f32>) -> f32 {
+    let sample = textureSampleLevel(t_y, s_surface, position, 0.0);
+    if (surface_locals.packed_16_bit != 0u) {
+        return dot(sample.rg, vec2<f32>(255.0, 65280.0) / 65535.0);
+    }
+    return sample.r;
+}
+
 @fragment
 fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
-    let y_sample = textureSampleLevel(t_y, s_surface, input.texture_position, 0.0);
-    let cb_cr_sample = textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0);
-    var y_cb_cr = vec4<f32>(y_sample.r, cb_cr_sample.rg, 1.0);
+    let position = transform_position(input.texture_position, surface_locals.transform);
+    var y = surface_luma(position);
+    if (surface_locals.sharpen > 0.0) {
+        // VLC's sharpen: the luma plus sigma times its 3x3 high-pass (8x the sample less its 8 neighbours).
+        let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(t_y));
+        var around = 0.0;
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                around += surface_luma(position + vec2<f32>(f32(dx), f32(dy)) * texel);
+            }
+        }
+        y = clamp(y + surface_locals.sharpen * (9.0 * y - around), 0.0, 1.0);
+    }
+    let cb_cr_sample = textureSampleLevel(t_cb_cr, s_surface, position, 0.0);
+    var y_cb_cr = vec4<f32>(y, cb_cr_sample.rg, 1.0);
     if (surface_locals.packed_16_bit != 0u) {
-        // Filtering is linear, so filtered (low, high) bytes recombine into the filtered value.
         let bytes_to_16_bit = vec2<f32>(255.0, 65280.0) / 65535.0;
         y_cb_cr = vec4<f32>(
-            dot(y_sample.rg, bytes_to_16_bit),
+            y,
             dot(cb_cr_sample.rg, bytes_to_16_bit),
             dot(cb_cr_sample.ba, bytes_to_16_bit),
             1.0);
