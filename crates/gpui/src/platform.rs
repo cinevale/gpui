@@ -1,4 +1,5 @@
 mod app_menu;
+mod dbusmenu;
 mod deprecated;
 mod keyboard;
 mod keystroke;
@@ -66,6 +67,7 @@ mod test;
 mod visual_test;
 
 pub use app_menu::*;
+pub use dbusmenu::{DbusMenuLayout, DbusMenuProps, DbusMenuTree};
 pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;
